@@ -29,12 +29,14 @@ From the paper (Table 3) and `h5ls -r` of `20231231.h5` (49 datasets): the root
 group carries file-level attributes; each modality is a group holding a
 device-specific subgroup (a hexadecimal id) with one dataset per channel and a
 time vector `t`. A channel is itself a group with `v` (native values) and/or
-`vEng` (engineering units); every dataset is `{N, 1}` float64.
+`vEng` (engineering units). Every dataset has shape `{N, 1}`: `t` is int64
+milliseconds since the Unix epoch, `v` and `vEng` are float32, and the SpO2
+`vEng` datasets are int32.
 
 | Group | Datasets (per device subgroup) | Unit | Rate |
 |---|---|---|---|
 | `/ACCELEROMETER_3D/<id>` | `t`, `x/v`, `x/vEng`, `y/…`, `z/…` | m/s² | 100 Hz |
-| `/ECG_LEAD_OFF_8_CH/<id>` | `t`, `la/vEng`, `ll/vEng`, `ra/vEng`, `v1/vEng`..`v6/vEng` | mV | 1 Hz |
+| `/ECG_LEAD_OFF_8_CH/<id>` | `t`, `la/vEng`, `ll/vEng`, `ra/vEng`, `v1/vEng`..`v6/vEng` | mV in the paper; `la`, `ll`, `ra` hold 0/1 flags | 1 Hz |
 | `/ELECTROCARDIOGRAM_8_CH/<id>` | `t`, `l1/v`, `l1/vEng`, `l2/…`, `v1/…`..`v6/…` | mV | 500 Hz |
 | `/RESPIRATION_3_CH/<id>` | `t`, `abd/vEng`, `trx/vEng`, `xif/vEng` | RUS | 50 Hz |
 | `/SPO2/<id>` | `t`, `spo2_eng/vEng`, `spo2_perfusion_eng/vEng`, `spo2_quality_eng/vEng`, `spo2_status_eng/vEng` | % | ~1 Hz |
