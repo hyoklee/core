@@ -720,6 +720,55 @@ DataverseStageResult DataverseStage(const std::string &src,
  *  ~/.clio/cae_dataverse, plus the persistent id with '/' and ':' made '_'. */
 std::string DataverseCacheDir(const DataverseSource &s);
 
+/**
+ * The manifest blob of an iowarp:: prefix after one more transfer into it.
+ * `previous` is the blob as it was ("" if none), `rows` this transfer's rows
+ * ("path\tsize\tfile_id\tmember\ttag\n" each). Several transfers may share a
+ * prefix (one OMNI transfer per web file): the "# <src> (<version>)" lines and
+ * rows of the other sources are kept, and a row whose tag this transfer wrote
+ * again, and this source's earlier comment, are replaced. Result: the source
+ * comments, the column header, the kept rows, then `rows`.
+ */
+inline std::string MergeDataverseManifest(const std::string &previous,
+                                          const std::string &src,
+                                          const std::string &version,
+                                          const std::string &rows) {
+  static const std::string kHeader = "# path\tsize\tfile_id\tmember\ttag";
+  auto lines = [](const std::string &text) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos < text.size()) {
+      size_t nl = text.find('\n', pos);
+      if (nl == std::string::npos) nl = text.size();
+      if (nl > pos) out.push_back(text.substr(pos, nl - pos));
+      pos = nl + 1;
+    }
+    return out;
+  };
+  auto tag_of = [](const std::string &row) {
+    const size_t tab = row.rfind('\t');
+    return tab == std::string::npos ? row : row.substr(tab + 1);
+  };
+  const std::vector<std::string> fresh = lines(rows);
+  std::vector<std::string> fresh_tags;
+  for (const auto &r : fresh) fresh_tags.push_back(tag_of(r));
+  const std::string own = "# " + src + " (";
+  std::string comments, kept;
+  for (const auto &l : lines(previous)) {
+    if (l == kHeader || l.compare(0, own.size(), own) == 0) continue;
+    if (l[0] == '#') {
+      comments += l + '\n';
+    } else {
+      bool replaced = false;
+      for (const auto &t : fresh_tags) replaced = replaced || t == tag_of(l);
+      if (!replaced) kept += l + '\n';
+    }
+  }
+  std::string out = comments + own + version + ")\n" + kHeader + '\n' + kept;
+  for (const auto &r : fresh) out += r + '\n';
+  return out;
+}
+
 }  // namespace clio::cae::core
 
 #endif  // CLIO_CAE_CORE_FACTORY_DATAVERSE_H_
