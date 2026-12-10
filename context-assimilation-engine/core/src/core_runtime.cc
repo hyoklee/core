@@ -35,6 +35,9 @@
 #include <clio_cae/core/factory/assimilation_ctx.h>
 #include <clio_cae/core/factory/assimilator_factory.h>
 #include <clio_cae/core/factory/path_policy.h>
+#if defined(CAE_ENABLE_DATAVERSE) && defined(CAE_ENABLE_HTTP)
+#include <clio_cae/core/factory/dataverse_file_assimilator.h>
+#endif
 #ifdef CLIO_CAE_ENABLE_HDF5
 #include <hdf5.h>
 #include <clio_cae/core/factory/hdf5_file_assimilator.h>
@@ -723,6 +726,13 @@ clio::run::TaskResume Runtime::ParseOmni(clio::run::shared_ptr<ParseOmniTask> &t
     task->SetReturnCode(static_cast<clio::run::u32>(-3));
     CLIO_CO_RETURN;
   }
+
+#if defined(CAE_ENABLE_DATAVERSE) && defined(CAE_ENABLE_HTTP)
+  // Download the web sources of iowarp:: transfers in parallel first; the
+  // loop below then assimilates each one from the staging cache in order.
+  DataverseFileAssimilator::Prefetch(assimilation_contexts,
+                                     DataverseFileAssimilator::PrefetchJobs());
+#endif
 
   // Process each assimilation context
   clio::run::u32 tasks_scheduled = 0;
