@@ -149,20 +149,26 @@ struct Run {
       }
     }
     const std::string api = DataverseFileUrl(src, id);
-    if (!src.url.empty()) {  // a plain web file: curl follows its redirects
-      *out = api;
-      return true;
-    }
-    for (int attempt = 0;; ++attempt) {
+    // A plain web file may redirect more than once (Hugging Face: resolve/ ->
+    // signed CDN URL); follow the chain here, once, rather than letting curl
+    // follow it on every ranged part: the first host often rate-limits (HTTP
+    // 429) and a 26 GB file in 16 MB parts would ask it 1,600 times.
+    const int max_hops = src.url.empty() ? 1 : 10;
+    std::string at = api;
+    for (int attempt = 0, hops = 0;; ++attempt) {
       int code = 0;
       std::string loc;
-      if (!Resolve(api, &code, &loc, err)) return false;
+      if (!Resolve(at, &code, &loc, err)) return false;
       requests += 1;
       std::string url;
-      if (code >= 300 && code < 400 && !loc.empty()) {
+      if (code >= 300 && code < 400 && !loc.empty() && ++hops < max_hops) {
+        at = loc;
+        attempt = -1;
+        continue;
+      } else if (code >= 300 && code < 400 && !loc.empty()) {
         url = loc;
       } else if (code == 200 || code == 206) {
-        url = api;
+        url = at;
       } else if ((code == 403 || code == 429 || code >= 500 || code == 0) &&
                  attempt < cfg.part_retries) {
         Say("data file " + std::to_string(id) + ": HTTP " +
@@ -171,7 +177,7 @@ struct Run {
         Backoff(attempt + 1);
         continue;
       } else {
-        *err = api + ": HTTP " + std::to_string(code);
+        *err = at + ": HTTP " + std::to_string(code);
         return false;
       }
       std::lock_guard<std::mutex> g(link_mu);
