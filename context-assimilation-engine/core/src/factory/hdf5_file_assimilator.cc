@@ -103,10 +103,13 @@ int CollectChunk(const hsize_t* offset, unsigned filter_mask, haddr_t addr,
 bool ReadDeflatedParallel(hid_t file_id, hid_t dset, size_t type_size,
                           const std::vector<hsize_t>& dims, char* out,
                           size_t total_bytes) {
-  static constexpr size_t kMinBytes = 64ull << 20;  // below this H5Dread is fine
+  // Below CAE_HDF5_INFLATE_MIN_BYTES (default 64 MiB) H5Dread is fast enough.
   const char* env = std::getenv("CAE_HDF5_INFLATE_THREADS");
   const long want = env ? std::strtol(env, nullptr, 10) : 16;
-  if (want <= 1 || total_bytes < kMinBytes || dims.empty()) return false;
+  const char* min_env = std::getenv("CAE_HDF5_INFLATE_MIN_BYTES");
+  const size_t min_bytes =
+      min_env ? std::strtoull(min_env, nullptr, 10) : (64ull << 20);
+  if (want <= 1 || total_bytes < min_bytes || dims.empty()) return false;
 
   hid_t dcpl = H5Dget_create_plist(dset);
   if (dcpl < 0) return false;

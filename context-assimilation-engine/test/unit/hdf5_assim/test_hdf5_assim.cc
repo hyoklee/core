@@ -137,6 +137,41 @@ bool GenerateTestHDF5File(const std::string& file_path) {
     HLOG(kInfo, "Created /double_dataset: 2D array (10x20) of doubles");
   }
 
+  // Chunked, filtered datasets with edge chunks in every dimension: the
+  // assimilator inflates these on several threads (ReadDeflatedParallel;
+  // main() lowers CAE_HDF5_INFLATE_MIN_BYTES so these small ones qualify).
+  {
+    hsize_t dims[3] = {37, 5, 6}, chunk[3] = {8, 2, 4};
+    hid_t sp = H5Screate_simple(3, dims, NULL);
+    hid_t dcpl = H5Pcreate(H5P_DATASET_CREATE);
+    H5Pset_chunk(dcpl, 3, chunk);
+    H5Pset_shuffle(dcpl);
+    H5Pset_deflate(dcpl, 4);
+    hid_t ds = H5Dcreate2(file_id, "/deflate_shuffle", H5T_NATIVE_DOUBLE, sp,
+                          H5P_DEFAULT, dcpl, H5P_DEFAULT);
+    std::vector<double> data(37 * 5 * 6);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = std::sin(0.1 * i) * 1e-9;
+    H5Dwrite(ds, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, data.data());
+    H5Dclose(ds);
+    H5Pclose(dcpl);
+    H5Sclose(sp);
+
+    hsize_t dims2[2] = {100, 33}, chunk2[2] = {16, 8};
+    sp = H5Screate_simple(2, dims2, NULL);
+    dcpl = H5Pcreate(H5P_DATASET_CREATE);
+    H5Pset_chunk(dcpl, 2, chunk2);
+    H5Pset_deflate(dcpl, 6);
+    ds = H5Dcreate2(file_id, "/deflate_only", H5T_STD_I32LE, sp, H5P_DEFAULT,
+                    dcpl, H5P_DEFAULT);
+    std::vector<int32_t> ints(100 * 33);
+    for (size_t i = 0; i < ints.size(); ++i) ints[i] = static_cast<int32_t>(i * 7 - 1000);
+    H5Dwrite(ds, H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, ints.data());
+    H5Dclose(ds);
+    H5Pclose(dcpl);
+    H5Sclose(sp);
+    HLOG(kInfo, "Created /deflate_shuffle and /deflate_only: chunked, filtered");
+  }
+
   // Dataset 3: /float_dataset - 1D array of 50 floats
   {
     hsize_t dims[1] = {50};
@@ -663,6 +698,15 @@ int main(int argc, char* argv[]) {
 #else
   setenv("CLIO_VOL_CHUNK_SIZE", "256", 1);
 #endif
+  // Every chunked deflate dataset goes through the parallel inflate, however
+  // small.
+#ifdef _WIN32
+  _putenv_s("CAE_HDF5_INFLATE_MIN_BYTES", "0");
+  _putenv_s("CAE_HDF5_INFLATE_THREADS", "4");
+#else
+  setenv("CAE_HDF5_INFLATE_MIN_BYTES", "0", 1);
+  setenv("CAE_HDF5_INFLATE_THREADS", "4", 1);
+#endif
 
   try {
     // Initialize CLIO Runtime runtime (CLIO_WITH_RUNTIME controls behavior)
@@ -763,7 +807,9 @@ int main(int argc, char* argv[]) {
       "int_dataset",
       "double_dataset",
       "float_dataset",
-      "group/nested_dataset"
+      "group/nested_dataset",
+      "deflate_shuffle",
+      "deflate_only"
     };
 
     HLOG(kInfo, "Expected {} datasets to be created", expected_datasets.size());
