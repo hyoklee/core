@@ -440,6 +440,27 @@ TEST_CASE("dataverse_stage_web_zip", "[dataverse][stage]") {
   REQUIRE(!m.ok);
 }
 
+TEST_CASE("dataverse_stage_web_redirect_resolved_once", "[dataverse][stage]") {
+  // A web file behind a redirect chain, fetched in many ranged parts: the
+  // chain is followed once, so the first host sees one request, not one per
+  // part (Hugging Face's resolve/ answers HTTP 429 to the latter).
+  auto &s = Server();
+  std::map<int64_t, std::string> b;
+  b[703] = Pattern(5u << 20, 703, true);
+  s.AddDataset("doi:10.5072/FK2/HUB", {}, b);
+  s.Reset();
+  ::setenv("CAE_HTTP_PART_MB", "1", 1);
+  const std::string base = "http://127.0.0.1:" + std::to_string(s.Port());
+  const std::string dir = TmpDir() + "/hub";
+  auto r = cae::DataverseStage(base + "/hub/703/big.h5", {}, {}, dir, "", false,
+                               nullptr);
+  ::unsetenv("CAE_HTTP_PART_MB");
+  INFO(r.error);
+  REQUIRE(r.ok);
+  REQUIRE(Slurp(dir + "/big.h5") == b[703]);
+  REQUIRE(s.hub_hits == 1);
+}
+
 TEST_CASE("dataverse_parse_web_url", "[dataverse]") {
   cae::DataverseSource s;
   std::string err;
