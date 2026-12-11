@@ -50,12 +50,269 @@
 #include <filesystem>
 #include <fstream>
 #include <system_error>
+#include <thread>
 #include <vector>
+
+#ifdef CAE_HAVE_ZLIB
+#include <fcntl.h>
+#include <unistd.h>
+#include <zlib.h>
+
+#include <atomic>
+#endif
 
 // Include clio_cte headers after closing any clio_cae namespace to avoid Method
 // namespace collision
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_tasks.h>
+
+#if defined(CAE_HAVE_ZLIB) && H5_VERSION_GE(1, 14, 0)
+#define CAE_HDF5_PARALLEL_INFLATE 1
+#endif
+
+#ifdef CAE_HDF5_PARALLEL_INFLATE
+namespace {
+
+struct RawChunk {
+  std::vector<hsize_t> offset;  // dataset coordinates of the chunk's origin
+  unsigned filter_mask;         // bit i set: filter i was skipped
+  haddr_t addr;
+  hsize_t size;
+};
+
+int CollectChunk(const hsize_t* offset, unsigned filter_mask, haddr_t addr,
+                 hsize_t size, void* op_data) {
+  auto* c = static_cast<std::pair<int, std::vector<RawChunk>>*>(op_data);
+  c->second.push_back(RawChunk{std::vector<hsize_t>(offset, offset + c->first),
+                               filter_mask, addr, size});
+  return H5_ITER_CONT;
+}
+
+/**
+ * Read a whole chunked dataset whose filters are deflate and optionally
+ * shuffle, in the file's datatype (as ProcessDataset's H5Dread does), by
+ * pread-ing the raw chunks and inflating them on several threads.
+ *
+ * H5Dread inflates one chunk after another on the calling thread: for a
+ * 14 GB gzip dataset of 300 KB chunks that is ~100 s, all of it zlib.
+ * Returns false (nothing written that the caller relies on) whenever the
+ * layout is not one this handles: not chunked, another filter, unallocated
+ * chunks (fill values), a small dataset, or a sanity check that fails. The
+ * caller then falls back to H5Dread.
+ */
+bool ReadDeflatedParallel(hid_t file_id, hid_t dset, size_t type_size,
+                          const std::vector<hsize_t>& dims, char* out,
+                          size_t total_bytes) {
+  static constexpr size_t kMinBytes = 64ull << 20;  // below this H5Dread is fine
+  const char* env = std::getenv("CAE_HDF5_INFLATE_THREADS");
+  const long want = env ? std::strtol(env, nullptr, 10) : 16;
+  if (want <= 1 || total_bytes < kMinBytes || dims.empty()) return false;
+
+  hid_t dcpl = H5Dget_create_plist(dset);
+  if (dcpl < 0) return false;
+  bool ok = H5Pget_layout(dcpl) == H5D_CHUNKED;
+  const int rank = static_cast<int>(dims.size());
+  std::vector<hsize_t> cdims(rank);
+  ok = ok && H5Pget_chunk(dcpl, rank, cdims.data()) == rank;
+  // The pipeline, in the order HDF5 applied it on write.
+  std::vector<H5Z_filter_t> pipeline;
+  bool has_deflate = false;
+  const int nfilters = ok ? H5Pget_nfilters(dcpl) : -1;
+  for (int i = 0; ok && i < nfilters; ++i) {
+    unsigned flags = 0;
+    size_t nelmts = 0;
+    unsigned cd[8];
+    char name[64];
+    nelmts = 8;
+    H5Z_filter_t id = H5Pget_filter2(dcpl, static_cast<unsigned>(i), &flags,
+                                     &nelmts, cd, sizeof(name), name, nullptr);
+    if (id == H5Z_FILTER_DEFLATE) {
+      has_deflate = true;
+    } else if (id != H5Z_FILTER_SHUFFLE) {
+      ok = false;  // fletcher32, szip, nbit, scaleoffset, plugins: H5Dread
+    }
+    pipeline.push_back(id);
+  }
+  H5Pclose(dcpl);
+  if (!ok || !has_deflate) return false;
+
+  // Every chunk must be allocated (no fill values to synthesize).
+  hsize_t expected = 1;
+  for (int d = 0; d < rank; ++d) {
+    if (cdims[d] == 0) return false;
+    expected *= (dims[d] + cdims[d] - 1) / cdims[d];
+  }
+  hsize_t nchunks = 0;
+  if (H5Dget_num_chunks(dset, H5S_ALL, &nchunks) < 0 || nchunks != expected) {
+    return false;
+  }
+  std::pair<int, std::vector<RawChunk>> collected{rank, {}};
+  collected.second.reserve(nchunks);
+  if (H5Dchunk_iter(dset, H5P_DEFAULT, CollectChunk, &collected) < 0 ||
+      collected.second.size() != nchunks) {
+    return false;
+  }
+  std::vector<RawChunk>& chunks = collected.second;
+
+  // Chunk addresses are relative to the file's base address (the user
+  // block, if any).
+  hsize_t userblock = 0;
+  hid_t fcpl = H5Fget_create_plist(file_id);
+  if (fcpl >= 0) {
+    H5Pget_userblock(fcpl, &userblock);
+    H5Pclose(fcpl);
+  }
+  const ssize_t name_len = H5Fget_name(file_id, nullptr, 0);
+  if (name_len <= 0) return false;
+  std::string path(static_cast<size_t>(name_len) + 1, '\0');
+  H5Fget_name(file_id, path.data(), path.size());
+  path.resize(static_cast<size_t>(name_len));
+  const int fd = open(path.c_str(), O_RDONLY);
+  if (fd < 0) return false;
+
+  size_t chunk_elems = 1;
+  for (hsize_t c : cdims) chunk_elems *= c;
+  const size_t chunk_bytes = chunk_elems * type_size;
+
+  const size_t nthreads = std::min<size_t>(
+      {static_cast<size_t>(want), chunks.size(),
+       std::max<size_t>(1, std::thread::hardware_concurrency())});
+  std::atomic<size_t> next{0};
+  std::atomic<bool> failed{false};
+  // Strides of the destination (C order), in elements.
+  std::vector<size_t> stride(rank, 1);
+  for (int d = rank - 2; d >= 0; --d) stride[d] = stride[d + 1] * dims[d + 1];
+
+  auto worker = [&]() {
+    std::vector<unsigned char> raw, a(chunk_bytes), b(chunk_bytes);
+    std::vector<hsize_t> idx(rank);
+    for (size_t i; !failed && (i = next.fetch_add(1)) < chunks.size();) {
+      const RawChunk& c = chunks[i];
+      raw.resize(c.size);
+      size_t got = 0;
+      while (got < c.size) {
+        const ssize_t n = pread(fd, raw.data() + got, c.size - got,
+                                static_cast<off_t>(c.addr + userblock + got));
+        if (n <= 0) break;
+        got += static_cast<size_t>(n);
+      }
+      if (got != c.size) {
+        failed = true;
+        break;
+      }
+      // Undo the pipeline in reverse, skipping filters masked for this chunk.
+      std::vector<unsigned char>* cur = &raw;
+      size_t cur_len = c.size;
+      for (int f = static_cast<int>(pipeline.size()) - 1; f >= 0 && !failed; --f) {
+        if (c.filter_mask & (1u << f)) continue;
+        std::vector<unsigned char>* dst = (cur == &a) ? &b : &a;
+        if (pipeline[f] == H5Z_FILTER_DEFLATE) {
+          uLongf n = static_cast<uLongf>(chunk_bytes);
+          if (uncompress(dst->data(), &n, cur->data(),
+                         static_cast<uLong>(cur_len)) != Z_OK ||
+              n != chunk_bytes) {
+            failed = true;
+            break;
+          }
+          cur_len = n;
+        } else {  // shuffle: byte j of element e was stored at j*n + e
+          if (cur_len != chunk_bytes) {
+            failed = true;
+            break;
+          }
+          const size_t n = chunk_bytes / type_size;
+          for (size_t j = 0; j < type_size; ++j) {
+            const unsigned char* src = cur->data() + j * n;
+            for (size_t e = 0; e < n; ++e) (*dst)[e * type_size + j] = src[e];
+          }
+        }
+        cur = dst;
+      }
+      if (failed) break;
+      if (cur_len != chunk_bytes) {
+        failed = true;
+        break;
+      }
+      // Scatter the chunk's valid region (edge chunks are clipped) into the
+      // dataset buffer, one run along the last dimension at a time.
+      std::vector<hsize_t> ext(rank);
+      for (int d = 0; d < rank; ++d) {
+        ext[d] = std::min(cdims[d], dims[d] - c.offset[d]);
+      }
+      const size_t run = ext[rank - 1] * type_size;
+      std::fill(idx.begin(), idx.end(), 0);
+      while (true) {
+        size_t src_e = 0, dst_e = 0;
+        for (int d = 0; d < rank; ++d) {
+          src_e = src_e * cdims[d] + idx[d];
+          dst_e += (c.offset[d] + idx[d]) * stride[d];
+        }
+        std::memcpy(out + dst_e * type_size, cur->data() + src_e * type_size,
+                    run);
+        int d = rank - 2;
+        while (d >= 0 && ++idx[d] == ext[d]) idx[d--] = 0;
+        if (d < 0) break;
+      }
+    }
+  };
+  std::vector<std::thread> pool;
+  for (size_t t = 1; t < nthreads; ++t) pool.emplace_back(worker);
+  worker();
+  for (auto& t : pool) t.join();
+  close(fd);
+  // The regions of the first and the last chunk, read back through HDF5
+  // itself, must equal what was decoded here: this checks the addresses (a
+  // user block), the filter pipeline and the scatter together.
+  for (const RawChunk* c : {&chunks.front(), &chunks.back()}) {
+    if (failed) break;
+    std::vector<hsize_t> ext(rank);
+    size_t n = type_size;
+    for (int d = 0; d < rank; ++d) {
+      ext[d] = std::min(cdims[d], dims[d] - c->offset[d]);
+      n *= ext[d];
+    }
+    std::vector<char> ref(n), mine(n);
+    hid_t fs = H5Dget_space(dset);
+    hid_t ms = H5Screate_simple(rank, ext.data(), nullptr);
+    hid_t ft = H5Dget_type(dset);
+    const bool read =
+        fs >= 0 && ms >= 0 && ft >= 0 &&
+        H5Sselect_hyperslab(fs, H5S_SELECT_SET, c->offset.data(), nullptr,
+                            ext.data(), nullptr) >= 0 &&
+        H5Dread(dset, ft, ms, fs, H5P_DEFAULT, ref.data()) >= 0;
+    if (ft >= 0) H5Tclose(ft);
+    if (ms >= 0) H5Sclose(ms);
+    if (fs >= 0) H5Sclose(fs);
+    // Gather the same region out of the decoded buffer.
+    std::vector<hsize_t> idx(rank, 0);
+    const size_t run = ext[rank - 1] * type_size;
+    size_t at = 0;
+    while (read) {
+      size_t e = 0;
+      for (int d = 0; d < rank; ++d) e += (c->offset[d] + idx[d]) * stride[d];
+      std::memcpy(mine.data() + at, out + e * type_size, run);
+      at += run;
+      int d = rank - 2;
+      while (d >= 0 && ++idx[d] == ext[d]) idx[d--] = 0;
+      if (d < 0) break;
+    }
+    if (!read || ref != mine) failed = true;
+  }
+  if (failed) {
+    HLOG(kWarning,
+         "Hdf5FileAssimilator: parallel inflate failed or disagreed with "
+         "H5Dread; falling back to H5Dread");
+    return false;
+  }
+  HLOG(kInfo,
+       "Hdf5FileAssimilator: inflated {} deflate chunk(s), {} bytes, on {} "
+       "thread(s)",
+       chunks.size(), total_bytes, nthreads);
+  return true;
+}
+
+}  // namespace
+#endif  // CAE_HDF5_PARALLEL_INFLATE
 
 namespace clio::cae::core {
 
@@ -1177,8 +1434,12 @@ clio::run::TaskResume Hdf5FileAssimilator::ProcessDataset(
   if (vstring) {
     std::memcpy(dataset_buffer, vstring_data.data(), total_bytes);
   } else {
-    read_status = H5Dread(dataset_id, datatype_id, H5S_ALL, H5S_ALL,
-                          H5P_DEFAULT, dataset_buffer);
+#ifdef CAE_HDF5_PARALLEL_INFLATE
+    if (!ReadDeflatedParallel(file_id, dataset_id, type_size, dims,
+                              dataset_buffer, total_bytes))
+#endif
+      read_status = H5Dread(dataset_id, datatype_id, H5S_ALL, H5S_ALL,
+                            H5P_DEFAULT, dataset_buffer);
   }
   if (read_status < 0) {
     HLOG(kError, "Hdf5FileAssimilator: H5Dread failed for dataset '{}'",
