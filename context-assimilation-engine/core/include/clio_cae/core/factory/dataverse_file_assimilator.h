@@ -12,6 +12,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace clio::cte::core {
 class Client;
@@ -50,6 +51,22 @@ class DataverseFileAssimilator : public BaseAssimilator {
 
   clio::run::TaskResume Schedule(const AssimilationCtx& ctx,
                                  int& error_code) override;
+
+  /**
+   * Stage the http(s) sources of an OMNI file's iowarp:: transfers into their
+   * cache directories, `jobs` at a time, before ParseOmni runs the transfers
+   * in order. Schedule() then finds each file already staged (same size, not
+   * fetched again) and only assimilates it, so an OMNI file with one transfer
+   * per web file (e.g. a Hugging Face dataset) downloads in parallel. Only an
+   * optimization: a source that fails here is fetched again, and its error
+   * reported, by Schedule(). Transfers with depends_on or on_fault, and
+   * repeated sources, are left alone. Blocks until every fetch is done.
+   * @return how many sources were staged.
+   */
+  static size_t Prefetch(const std::vector<AssimilationCtx>& ctxs, size_t jobs);
+
+  /** CAE_OMNI_PREFETCH_JOBS (default 4, 0 or 1 = no prefetch). */
+  static size_t PrefetchJobs();
 
  private:
   std::shared_ptr<clio::cte::core::Client> cte_client_;

@@ -15,7 +15,9 @@
 // on the Dataverse host, throttling and expired-link retries, skip on rerun,
 // the manifest, and the error paths. Needs curl on PATH.
 
+#include <clio_cae/core/factory/assimilation_ctx.h>
 #include <clio_cae/core/factory/dataverse.h>
+#include <clio_cae/core/factory/dataverse_file_assimilator.h>
 #include <clio_cae/core/factory/http_auth.h>
 
 #include <arpa/inet.h>
@@ -460,6 +462,52 @@ TEST_CASE("dataverse_parse_web_url", "[dataverse]") {
   cae::DataverseSource d;
   REQUIRE(cae::ParseDataverseUrl("dataverse://h.org/doi:10.1/X", &d, &err));
   REQUIRE(d.url.empty());
+}
+
+TEST_CASE("dataverse_omni_prefetch", "[dataverse][stage]") {
+  // ParseOmni's prefetch: the distinct web sources of iowarp:: transfers are
+  // staged in parallel into their cache directories; transfers with
+  // depends_on or on_fault, file:: destinations and repeated sources are not,
+  // and a failed source is only logged.
+  auto &s = Server();
+  std::map<int64_t, std::string> b;
+  for (int64_t id = 711; id <= 715; ++id) b[id] = Pattern(300000 + id, id, true);
+  s.AddDataset("doi:10.5072/FK2/PRE", {}, b);
+  s.Reset();
+  const std::string base = "http://127.0.0.1:" + std::to_string(s.Port());
+  ::setenv("CAE_DATAVERSE_CACHE", (TmpDir() + "/prefetch").c_str(), 1);
+  auto ctx = [&](int64_t id, const std::string &dst) {
+    cae::AssimilationCtx c;
+    c.src = base + "/web/" + std::to_string(id) + "/f" + std::to_string(id) + ".h5";
+    c.dst = dst;
+    c.format = "hdf5";
+    c.include_patterns = {"hdf5:*"};  // dataset patterns do not select objects
+    return c;
+  };
+  std::vector<cae::AssimilationCtx> ctxs = {
+      ctx(711, "iowarp::pre"), ctx(712, "iowarp::pre"), ctx(713, "iowarp::pre"),
+      ctx(714, "iowarp::pre2"),
+      ctx(711, "iowarp::pre3"),                // repeated source
+      ctx(715, "file::" + TmpDir() + "/x"),    // not to clio-core
+      ctx(799, "iowarp::pre")};                // missing: logged, not fatal
+  cae::AssimilationCtx dep = ctx(712, "iowarp::dep");
+  dep.src += "?again";
+  dep.depends_on = "first";
+  ctxs.push_back(dep);
+  REQUIRE(cae::DataverseFileAssimilator::Prefetch(ctxs, 1) == 0);
+  REQUIRE(cae::DataverseFileAssimilator::Prefetch(ctxs, 4) == 4);
+  for (int64_t id = 711; id <= 714; ++id) {
+    cae::DataverseSource src;
+    std::string err;
+    REQUIRE(cae::ParseDataverseUrl(ctxs[id - 711].src, &src, &err));
+    REQUIRE(Slurp(cae::DataverseCacheDir(src) + "/f" + std::to_string(id) +
+                  ".h5") == b[id]);
+  }
+  cae::DataverseSource other;
+  std::string err;
+  REQUIRE(cae::ParseDataverseUrl(ctxs[5].src, &other, &err));
+  REQUIRE(!Exists(cae::DataverseCacheDir(other)));
+  ::unsetenv("CAE_DATAVERSE_CACHE");
 }
 
 TEST_CASE("dataverse_cache_dir", "[dataverse]") {
