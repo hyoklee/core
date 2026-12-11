@@ -173,6 +173,35 @@ TEST_CASE("dataverse_selection_rules", "[dataverse]") {
   REQUIRE(!cae::SafeRelPath("a/./b"));
 }
 
+TEST_CASE("dataverse_manifest_merge", "[dataverse]") {
+  const std::string h = "# path\tsize\tfile_id\tmember\ttag\n";
+  // First transfer into an empty prefix.
+  const std::string a = cae::MergeDataverseManifest(
+      "", "https://h/a.zip", "web", "a.zip/x\t10\t0\tx\tp/a.zip/x\n");
+  REQUIRE(a == "# https://h/a.zip (web)\n" + h + "a.zip/x\t10\t0\tx\tp/a.zip/x\n");
+  // A second source keeps the first one's comment and rows.
+  const std::string b =
+      cae::MergeDataverseManifest(a, "https://h/b.h5", "web", "b.h5\t5\t0\t\tp/b.h5\n");
+  REQUIRE(b == "# https://h/a.zip (web)\n# https://h/b.h5 (web)\n" + h +
+                   "a.zip/x\t10\t0\tx\tp/a.zip/x\nb.h5\t5\t0\t\tp/b.h5\n");
+  // The same source again replaces its comment and its row.
+  const std::string c =
+      cae::MergeDataverseManifest(b, "https://h/b.h5", "web", "b.h5\t6\t0\t\tp/b.h5\n");
+  REQUIRE(c == "# https://h/a.zip (web)\n# https://h/b.h5 (web)\n" + h +
+                   "a.zip/x\t10\t0\tx\tp/a.zip/x\nb.h5\t6\t0\t\tp/b.h5\n");
+  // A row written by another source under the same tag is replaced too.
+  const std::string d =
+      cae::MergeDataverseManifest(c, "https://h/c.h5", "web", "b.h5\t7\t0\t\tp/b.h5\n");
+  REQUIRE(d.find("b.h5\t6\t") == std::string::npos);
+  REQUIRE(d.find("b.h5\t7\t") != std::string::npos);
+  // A manifest without a trailing newline (or any garbage tail) still parses.
+  const std::string e = cae::MergeDataverseManifest(
+      "# https://h/a.zip (web)\n" + h + "a.zip/x\t10\t0\tx\tp/a.zip/x",
+      "https://h/b.h5", "web", "");
+  REQUIRE(e == "# https://h/a.zip (web)\n# https://h/b.h5 (web)\n" + h +
+                   "a.zip/x\t10\t0\tx\tp/a.zip/x\n");
+}
+
 TEST_CASE("dataverse_zip_directory", "[dataverse]") {
   CheckZip(/*zip64=*/false, "");
   CheckZip(/*zip64=*/false, "an archive comment");
