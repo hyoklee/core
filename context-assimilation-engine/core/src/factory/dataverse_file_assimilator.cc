@@ -260,11 +260,11 @@ clio::run::TaskResume DataverseFileAssimilator::Schedule(
 #endif
 
   // The manifest blob: what was ingested, for a client that starts from the
-  // prefix tag.
+  // prefix tag. Several transfers may share one prefix (an OMNI file with one
+  // transfer per web file): the rows of the other sources are kept, this
+  // source's rows replace any earlier ones, and the blob is rewritten whole.
   {
     std::ostringstream m;
-    m << "# " << ctx.src << " (" << staged.version << ")\n"
-      << "# path\tsize\tfile_id\tmember\ttag\n";
     for (const auto &o : staged.objects) {
       const auto t = transcoded.find(o.path);
       const bool video = t != transcoded.end();
@@ -285,6 +285,29 @@ clio::run::TaskResume DataverseFileAssimilator::Schedule(
       error_code = -21;
       CLIO_CO_RETURN;
     }
+    std::string previous;
+    auto sz = cte_client_->AsyncGetBlobSize(tag_id, "manifest");
+    CLIO_CO_AWAIT(sz);
+    const clio::run::u64 old_size = sz->GetReturnCode() == 0 ? sz->size_ : 0;
+    if (old_size > 0) {
+      auto obuf = CLIO_IPC->AllocateBuffer(old_size);
+      if (!obuf.IsNull()) {
+        ctp::ipc::ShmPtr<> oshm(obuf.shm_);
+        auto get = cte_client_->AsyncGetBlob(tag_id, "manifest", 0, old_size,
+                                             0, oshm);
+        CLIO_CO_AWAIT(get);
+        if (get->GetReturnCode() == 0) {
+          previous.assign(obuf.ptr_, static_cast<size_t>(old_size));
+        }
+        CLIO_IPC->FreeBuffer(obuf);
+      }
+      // A put at offset 0 does not shrink a blob: a shorter manifest would
+      // keep the tail of the old one. Drop it before writing.
+      auto del = cte_client_->AsyncDelBlob(tag_id, "manifest");
+      CLIO_CO_AWAIT(del);
+    }
+    manifest = MergeDataverseManifest(previous, ctx.src, staged.version,
+                                      manifest);
     auto buf = CLIO_IPC->AllocateBuffer(manifest.size());
     std::memcpy(buf.ptr_, manifest.data(), manifest.size());
     auto put = cte_client_->AsyncPutBlob(tag_id, "manifest", 0, manifest.size(),

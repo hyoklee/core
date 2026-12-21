@@ -264,6 +264,34 @@ TEST_CASE("web_zip_ingest_to_cte", "[http][ingest]") {
   REQUIRE(Slurp(out) == kReadme);
 }
 
+TEST_CASE("web_ingest_shared_prefix_manifest", "[http][ingest]") {
+  // One transfer per web file into the same prefix: the manifest lists every
+  // file, and a shorter manifest written last keeps no tail of the longer one.
+  auto &w = World::Get();
+  REQUIRE(w.Ingest(w.base + "/web/901/release.zip", "iowarp::webm",
+                   {"*.zip/rel/test.h5", "*.zip/rel/notes.txt", "hdf5:*data"}) ==
+          0);
+  const std::string first = Blob("webm", "manifest");
+  REQUIRE(w.Ingest(w.base + "/web/902/README.txt", "iowarp::webm", {},
+                   "binary") == 0);
+  const std::string m = Blob("webm", "manifest");
+  INFO(m);
+  REQUIRE(m.find("# " + w.base + "/web/901/release.zip (web)\n") == 0);
+  REQUIRE(m.find("# " + w.base + "/web/902/README.txt (web)\n") !=
+          std::string::npos);
+  REQUIRE(m.find("release.zip/rel/test.h5\t") != std::string::npos);
+  REQUIRE(m.find("release.zip/rel/notes.txt\t") != std::string::npos);
+  REQUIRE(m.find("README.txt\t") != std::string::npos);
+  REQUIRE(m.size() > first.size());
+  REQUIRE(m.back() == '\n');
+  // Ingesting the same file again replaces its row instead of adding one.
+  REQUIRE(w.Ingest(w.base + "/web/902/README.txt", "iowarp::webm", {},
+                   "binary") == 0);
+  const std::string again = Blob("webm", "manifest");
+  REQUIRE(again.size() == m.size());
+  REQUIRE(Blob("webm/README.txt", "chunk_0") == kReadme);
+}
+
 TEST_CASE("dataverse_ingest_errors", "[dataverse][ingest]") {
   auto &w = World::Get();
   const std::string src = "dataverse::" + w.base + "/doi:10.5072/FK2/ING";
