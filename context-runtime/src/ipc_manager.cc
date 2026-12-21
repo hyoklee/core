@@ -61,6 +61,7 @@
 #include <cerrno>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -4085,6 +4086,35 @@ size_t IpcManager::WreapAllIpcs() {
   return reaped_count;
 }
 
+namespace {
+
+/**
+ * The pid a per-process segment is named for: clio_<pid>_<index> (data
+ * segments) or clio-<pid>-<suffix> (rings).
+ * @param name a memfd directory entry
+ * @return the pid, or 0 when the name has neither form
+ */
+int SegmentOwnerFromName(const std::string &name) {
+  const bool data = name.rfind("clio_", 0) == 0;
+  if (!data && name.rfind("clio-", 0) != 0) return 0;
+  const char *digits = name.c_str() + 5;
+  char *end = nullptr;
+  const long pid = std::strtol(digits, &end, 10);
+  if (end == digits || pid <= 0 || pid > INT_MAX) return 0;
+  if (data) {
+    if (*end != '_') return 0;
+    const char *idx = end + 1;
+    char *idx_end = nullptr;
+    std::strtoul(idx, &idx_end, 10);
+    if (idx_end == idx || *idx_end != '\0') return 0;
+  } else if (*end != '-') {
+    return 0;
+  }
+  return static_cast<int>(pid);
+}
+
+}  // namespace
+
 size_t IpcManager::ClearUserIpcs() {
   size_t removed_count = 0;
   std::string memfd_dir = ctp::SystemInfo::GetMemfdDir();
@@ -4145,6 +4175,16 @@ size_t IpcManager::ClearUserIpcs() {
           continue;
         }
       }
+    } else if (int owner_pid = SegmentOwnerFromName(name);
+               owner_pid > 0 && owner_pid != current_pid &&
+               ctp::SystemInfo::IsProcessAlive(owner_pid)) {
+      // macOS/BSD: segments are plain files, so the symlink test above cannot
+      // see their owner. A replacement runtime would otherwise delete the
+      // segments of clients that are still attached and about to re-register
+      // them with it.
+      HLOG(kDebug, "ClearUserIpcs: keeping {} (named for live pid {})", name,
+           owner_pid);
+      continue;
     }
 
     // The runtime pid record (chi_runtime_pid_<user>_<port>) is a plain file,
