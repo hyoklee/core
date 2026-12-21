@@ -21,11 +21,16 @@
 #include <fnmatch.h>
 #endif
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 // clio_cte headers after the clio_cae ones (Method namespace collision; see
@@ -57,6 +62,67 @@ bool MatchesAny(const std::vector<std::string> &globs, const std::string &p) {
 #endif
 
 }  // namespace
+
+size_t DataverseFileAssimilator::PrefetchJobs() {
+  const char *e = std::getenv("CAE_OMNI_PREFETCH_JOBS");
+  if (e == nullptr || *e == '\0') return 4;
+  const long v = std::strtol(e, nullptr, 10);
+  return v < 0 ? 0 : (v > 64 ? 64 : static_cast<size_t>(v));
+}
+
+size_t DataverseFileAssimilator::Prefetch(
+    const std::vector<AssimilationCtx> &ctxs, size_t jobs) {
+  if (jobs <= 1) return 0;
+  std::vector<const AssimilationCtx *> todo;
+  std::set<std::string> seen;
+  for (const auto &c : ctxs) {
+    const bool web = c.src.compare(0, 7, "http://") == 0 ||
+                     c.src.compare(0, 8, "https://") == 0;
+    if (!web || c.on_fault || !c.depends_on.empty() ||
+        c.dst.compare(0, 8, "iowarp::") != 0 || c.src.find("app.globus.org") != std::string::npos ||
+        !seen.insert(c.src).second) {
+      continue;
+    }
+    todo.push_back(&c);
+  }
+  if (todo.size() < 2) return 0;
+  const auto t0 = std::chrono::steady_clock::now();
+  std::atomic<size_t> next{0}, staged{0};
+  auto worker = [&]() {
+    for (size_t i; (i = next.fetch_add(1)) < todo.size();) {
+      const AssimilationCtx &c = *todo[i];
+      DataverseSource source;
+      std::string err;
+      if (!ParseDataverseUrl(c.src, &source, &err)) continue;
+      std::vector<std::string> inc, exc;  // object patterns, as in Schedule()
+      for (const auto &p : c.include_patterns)
+        if (p.compare(0, 5, "hdf5:") != 0) inc.push_back(p);
+      for (const auto &p : c.exclude_patterns)
+        if (p.compare(0, 5, "hdf5:") != 0) exc.push_back(p);
+      const DataverseStageResult r = DataverseStage(
+          c.src, inc, exc, DataverseCacheDir(source), c.src_token,
+          /*list_only=*/false, [](const std::string &) {});
+      if (r.ok) {
+        ++staged;
+      } else {
+        HLOG(kWarning,
+             "DataverseFileAssimilator: prefetch of {} failed ({}); the "
+             "transfer fetches it again",
+             c.src, r.error);
+      }
+    }
+  };
+  std::vector<std::thread> pool;
+  for (size_t j = 0; j < std::min(jobs, todo.size()); ++j) pool.emplace_back(worker);
+  for (auto &t : pool) t.join();
+  HLOG(kInfo,
+       "DataverseFileAssimilator: prefetched {} of {} web sources with {} "
+       "jobs in {:.1f} s",
+       staged.load(), todo.size(), std::min(jobs, todo.size()),
+       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+           .count());
+  return staged.load();
+}
 
 DataverseFileAssimilator::DataverseFileAssimilator(
     std::shared_ptr<clio::cte::core::Client> cte_client)
