@@ -69,6 +69,10 @@ inline std::string DatasetJson(const std::vector<DvFile> &fs,
  *                                   `norange` ids)
  *   GET /web/<id>/<name>            the bytes, honouring Range: a plain web
  *                                   file (no Dataverse API)
+ *   GET /hub/<id>/<name>            302 to /cdn/<id>/<name> on "localhost",
+ *                                   which 302s to /web/<id>/<name>: a web
+ *                                   file behind a redirect chain (Hugging
+ *                                   Face resolve/ -> CDN); counts hub_hits
  *
  * The storage redirect names "localhost" while the Dataverse base is
  * "127.0.0.1", so they are different hosts to the stager, as on S3.
@@ -124,6 +128,7 @@ class FakeDataverse {
   std::atomic<int> resolves{0};          ///< access API requests
   std::atomic<int> api_without_key{0};   ///< API requests lacking the key
   std::atomic<int> storage_with_key{0};  ///< storage requests carrying it
+  std::atomic<int> hub_hits{0};          ///< /hub/ requests (first hop)
   std::string want_key;
   std::map<int64_t, int> resolves_by_id;
 
@@ -132,6 +137,7 @@ class FakeDataverse {
     resolves = 0;
     api_without_key = 0;
     storage_with_key = 0;
+    hub_hits = 0;
     resolves_by_id.clear();
   }
   int ResolvesOf(int64_t id) {
@@ -292,6 +298,15 @@ class FakeDataverse {
       } else {
         ServeBytes(fd, body, range, norange.count(id) == 0, head);
       }
+    } else if (path.compare(0, 5, "/hub/") == 0 ||
+               path.compare(0, 5, "/cdn/") == 0) {
+      const bool hub = path[1] == 'h';
+      if (hub) ++hub_hits;
+      Reply(fd, "302 Found",
+            "Location: http://" + std::string(hub ? "localhost" : "127.0.0.1") +
+                ":" + std::to_string(port_) + (hub ? "/cdn/" : "/web/") +
+                path.substr(5) + "\r\n",
+            "");
     } else if (path.compare(0, 5, "/web/") == 0) {
       const int64_t id = std::atoll(path.c_str() + 5);
       std::string body;
