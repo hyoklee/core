@@ -79,10 +79,7 @@ bool Runtime::ContainerAlive(clio::run::u32 container) const {
 }
 
 clio::cte::core::Client *Runtime::Self() {
-  if (!self_client_) {
-    self_client_ = std::make_unique<clio::cte::core::Client>(pool_id_);
-  }
-  return self_client_.get();
+  return self_client_.Ensure(pool_id_);
 }
 
 clio::run::TaskResume Runtime::InvalidateCachedEverywhere(TagId tag,
@@ -102,13 +99,20 @@ clio::run::TaskResume Runtime::InvalidateCachedEverywhere(TagId tag,
 }
 
 void Runtime::NoteHandoff(clio::run::u32 owner, const TagId &tag,
-                          const std::string &name, bool deleted) {
+                          const std::string &name, bool deleted, bool meta,
+                          clio::run::u64 end) {
   std::lock_guard<std::mutex> g(handoff_mu_);
   const std::string key = std::to_string(tag.major_) + "." +
                           std::to_string(tag.minor_) + "." + name;
-  handoff_[owner][key] = HandoffEntry{tag, name, deleted, ++handoff_seq_,
-                                      clio::cte::core::GetWallTimeNs()};
-  LogHandoff(kHandoffNote, owner, handoff_[owner][key]);
+  auto &entries = handoff_[owner];
+  auto it = entries.find(key);
+  // Bytes written here by earlier changes of the same absence count too.
+  if (it != entries.end() && !it->second.deleted_ && end != ~0ull) {
+    end = std::max(end, it->second.cover_);
+  }
+  entries[key] = HandoffEntry{tag, name, deleted, ++handoff_seq_,
+                              clio::cte::core::GetWallTimeNs(), meta, end};
+  LogHandoff(kHandoffNote, owner, entries[key]);
 }
 
 namespace {
@@ -117,6 +121,9 @@ namespace {
 constexpr clio::run::u64 kOwnerWriteKeepNs = 600ull * 1000000000ull;
 /** A hand-back push the owner dropped: its own copy is newer. */
 constexpr clio::run::u32 kHandoffStaleRc = 7741;
+/** A hand-back push the owner cannot take now: an operation replacing the
+ *  blob is running. Not applied; stays in the stand-in's log. */
+constexpr clio::run::u32 kHandoffBusyRc = 7742;
 }  // namespace
 
 void Runtime::NoteOwnerWrite(const TagId &tag, const std::string &name) {
@@ -125,16 +132,49 @@ void Runtime::NoteOwnerWrite(const TagId &tag, const std::string &name) {
                           std::to_string(tag.minor_) + "." + name;
   std::lock_guard<std::mutex> g(owner_write_mu_);
   owner_write_ns_[key] = now;
-  if (owner_write_ns_.size() > 65536) {
+  // Prune expired entries only when the map has doubled since the last pass.
+  // Pruning whenever it held more than 65536 rescanned the whole map on EVERY
+  // write once that many blobs had been written within kOwnerWriteKeepNs
+  // (nothing expired, so it never shrank): O(n) per record under this mutex,
+  // and a git checkout's batches held a worker for seconds each.
+  if (owner_write_ns_.size() > owner_write_prune_at_) {
     for (auto it = owner_write_ns_.begin(); it != owner_write_ns_.end();) {
       it = now - it->second > kOwnerWriteKeepNs ? owner_write_ns_.erase(it)
                                                 : std::next(it);
     }
+    owner_write_prune_at_ =
+        std::max<size_t>(65536, owner_write_ns_.size() * 2);
+  }
+}
+
+void Runtime::LogHandback(const TagId &tag, const std::string &name,
+                          clio::run::u64 off, clio::run::u64 age_plus_one,
+                          bool refused, clio::run::u64 newer_by_ns) {
+  // Every one of a short outage, then only doubling counts: a long outage
+  // hands back one blob per page written during it.
+  constexpr clio::run::u64 kLogFirst = 64;
+  std::atomic<clio::run::u64> &count =
+      refused ? handbacks_refused_ : handbacks_applied_;
+  const clio::run::u64 k = count.fetch_add(1) + 1;
+  if (k > kLogFirst && (k & (k - 1)) != 0) return;
+  // The change's version is its time: its age as the stand-in measured it.
+  const double age_ms =
+      age_plus_one == 0 ? -1.0 : static_cast<double>(age_plus_one - 1) / 1e6;
+  if (refused) {
+    HLOG(kWarning, "replication: REFUSED hand-back of {}.{}/{} at {}: the "
+         "stand-in changed it {} ms ago, this owner wrote it {} ms after "
+         "that ({} refused so far)", tag.major_, tag.minor_, name, off,
+         age_ms, static_cast<double>(newer_by_ns) / 1e6, k);
+  } else {
+    HLOG(kInfo, "replication: applied hand-back of {}.{}/{} at {}: changed "
+         "at the stand-in {} ms ago ({} applied so far)", tag.major_,
+         tag.minor_, name, off, age_ms, k);
   }
 }
 
 bool Runtime::OwnerWroteAfter(const TagId &tag, const std::string &name,
-                              clio::run::u64 age_plus_one) {
+                              clio::run::u64 age_plus_one,
+                              clio::run::u64 *newer_by_ns) {
   if (age_plus_one == 0) return false;  // unknown (replayed from the log)
   // When the stand-in's change happened, on THIS node's clock: now minus
   // its age as the stand-in measured it (PushOne). Skew-free; the push's
@@ -147,12 +187,53 @@ bool Runtime::OwnerWroteAfter(const TagId &tag, const std::string &name,
                           std::to_string(tag.minor_) + "." + name;
   std::lock_guard<std::mutex> g(owner_write_mu_);
   auto it = owner_write_ns_.find(key);
-  return it != owner_write_ns_.end() && it->second > ns;
+  if (it == owner_write_ns_.end() || it->second <= ns) return false;
+  *newer_by_ns = it->second - ns;
+  return true;
 }
 
 // ===========================================================================
 // Writes
 // ===========================================================================
+
+clio::run::TaskResume Runtime::TagXattr(
+    clio::run::shared_ptr<clio::cte::core::TagXattrTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u32 op = task->op_;
+  const bool copied = op == clio::cte::core::kTagXattrSet ||
+                      op == clio::cte::core::kTagXattrDel;
+  // Taken before the core runs on this task object.
+  const TagId tag = task->tag_id_;
+  const std::string key = task->key_.str();
+  const std::string value = copied ? task->value_.str() : std::string();
+  CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTagXattr,
+                              task.template Cast<clio::run::Task>()));
+  if (!copied || task->GetReturnCode() != 0 || config_.remote_copies_ <= 0) {
+    CLIO_CO_RETURN;
+  }
+  {
+    // The copies take the change unconditionally (upsert / absent-is-fine):
+    // the create/replace/must-exist checks were the primary's. A dead
+    // holder misses it, which costs availability in the next outage, not
+    // correctness: the returning owner keeps the newer record.
+    const clio::run::u32 n = NumContainers();
+    for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n);
+         ++i) {
+      const clio::run::u32 c = (container_id_ + i) % n;
+      if (!ContainerAlive(c)) continue;
+      const auto where =
+          clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(c));
+      auto f = op == clio::cte::core::kTagXattrSet
+                   ? GetCoreClient()->AsyncTagSetXattr(tag, key, value, 0,
+                                                       where)
+                   : GetCoreClient()->AsyncTagDelXattr(tag, key, 0, where);
+      CLIO_CO_AWAIT(f);
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 
 clio::run::TaskResume Runtime::MirrorRange(TagId tag, std::string name,
                                            clio::run::u64 off,
@@ -184,6 +265,45 @@ clio::run::TaskResume Runtime::MirrorRange(TagId tag, std::string name,
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
+}
+
+std::vector<std::pair<clio::run::u32,
+                      std::vector<std::pair<TagId, std::string>>>>
+Runtime::TakeDueRemirrors() {
+  std::vector<std::pair<clio::run::u32,
+                        std::vector<std::pair<TagId, std::string>>>>
+      todo;
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> g(remirror_mu_);
+  for (auto it = remirror_.begin(); it != remirror_.end();) {
+    auto bo = remirror_backoff_.find(it->first);
+    if (!ContainerAlive(it->first) ||
+        (bo != remirror_backoff_.end() && now < bo->second.first)) {
+      ++it;
+      continue;
+    }
+    std::vector<std::pair<TagId, std::string>> blobs;
+    for (auto &kv : it->second) blobs.push_back(kv.second);
+    todo.emplace_back(it->first, std::move(blobs));
+    it = remirror_.erase(it);
+  }
+  return todo;
+}
+
+void Runtime::NoteRemirrorPass(clio::run::u32 holder, clio::run::u32 done,
+                               size_t total) {
+  constexpr clio::run::u64 kFirstBackoffMs = 1000;
+  constexpr clio::run::u64 kMaxBackoffMs = 60000;
+  std::lock_guard<std::mutex> g(remirror_mu_);
+  if (done != 0 || total == 0) {
+    remirror_backoff_.erase(holder);
+    return;
+  }
+  auto &bo = remirror_backoff_[holder];
+  bo.second = bo.second == 0 ? kFirstBackoffMs
+                             : std::min(kMaxBackoffMs, bo.second * 2);
+  bo.first = std::chrono::steady_clock::now() +
+             std::chrono::milliseconds(bo.second);
 }
 
 void Runtime::NoteRemirror(clio::run::u32 holder, const TagId &tag,
@@ -323,10 +443,21 @@ clio::run::TaskResume Runtime::PutBlob(
     // write routed here because the owner is down (failover).
     const bool failover =
         (task->context_.op_flags_ & Context::kShadowCopy) == 0;
+    if (!failover) {
+      // A remote copy is ONE copy on this holder: no local replicas of it
+      // (num_replicas protects the owner's devices). Running the write-
+      // through here stored every byte 2 x (1 + num_replicas) times (#1460).
+      CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kPutBlob,
+                                  task.template Cast<clio::run::Task>()));
+      CLIO_CO_RETURN;
+    }
     task->context_.op_flags_ |= Context::kShadowCopy;
     CLIO_CO_AWAIT(PutBlobLocal(task));
     if (failover && task->GetReturnCode() == 0) {
-      NoteHandoff(owner, tag, name, false);
+      clio::run::u64 lo = 0, end = 0;
+      clio::cte::core::BlobRequestRange(*task, &lo, &end);
+      NoteHandoff(owner, tag, name, false,
+                  (task->context_.op_flags_ & Context::kMetaBlob) != 0, end);
       CLIO_CO_AWAIT(InvalidateCachedEverywhere(tag, name));
     }
     CLIO_CO_RETURN;
@@ -334,14 +465,45 @@ clio::run::TaskResume Runtime::PutBlob(
   // This container owns the blob: after a restart, the stand-in's copy of
   // it lands first.
   CLIO_CO_AWAIT(AwaitHandback(task->context_));
+  OwedHold hold;
+  if (OwedRound() &&
+      (task->context_.op_flags_ & Context::kHandoffPush) == 0) {
+    bool lost = false;
+    CLIO_CO_AWAIT(AwaitOwedPut(task, &hold, &lost));
+    if (lost) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
+  if (hold.Replacing()) {
+    bool fail = false;
+    CLIO_CO_AWAIT(TestReplace("put", &fail));
+    if (fail) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
   const bool handoff_push =
       (task->context_.op_flags_ & Context::kHandoffPush) != 0;
   // A hand-back push older than a change this owner took itself since it
   // came back (a partition heals without a restart, so no hand-back gate
   // holds clients off) would roll the blob back: drop it (#1283).
-  if (handoff_push && OwnerWroteAfter(tag, name, task->context_.generation_)) {
-    task->SetReturnCode(kHandoffStaleRc);
-    CLIO_CO_RETURN;
+  const clio::run::u64 push_age = task->context_.generation_;
+  const clio::run::u64 push_off = task->offset_;
+  if (handoff_push) {
+    clio::run::u64 newer_by_ns = 0;
+    const Handback hb =
+        OwnerWroteAfter(tag, name, push_age, &newer_by_ns)
+            ? Handback::kStale
+            : AdmitHandback(tag, name, push_age, &hold);
+    if (hb == Handback::kStale) {
+      LogHandback(tag, name, push_off, push_age, true, newer_by_ns);
+    }
+    if (hb != Handback::kApply) {
+      task->SetReturnCode(hb == Handback::kStale ? kHandoffStaleRc
+                                                 : kHandoffBusyRc);
+      CLIO_CO_RETURN;
+    }
   }
   CLIO_CO_AWAIT(PutBlobLocal(task));
   if (task->GetReturnCode() != 0) CLIO_CO_RETURN;
@@ -349,9 +511,11 @@ clio::run::TaskResume Runtime::PutBlob(
   // mirroring it back would overwrite that copy with what the push read
   // before a still-running failover put finished (#1154).
   if (handoff_push) {
+    LogHandback(tag, name, push_off, push_age, false, 0);
     CLIO_CO_RETURN;
   }
   NoteOwnerWrite(tag, name);
+  hold.Succeed();
   std::vector<clio::cte::core::BlobRegion> regions;
   clio::cte::core::ForEachBlobRegion(*task,
       [&regions](const clio::cte::core::BlobRegion &r) {
@@ -402,6 +566,9 @@ clio::run::TaskResume Runtime::MultiPutBlob(
     (owner == container_id_ ? owned : foreign)++;
   }
   if (owned > 0 && foreign > 0) all_here = false;
+  // Some of this container's records may still be owed by a stand-in: one
+  // by one, so PutBlob holds just those (#1564).
+  if (owned > 0 && OwedRound()) all_here = false;
   if (!all_here) {
     task->num_ok_ = 0;
     task->first_rc_ = 0;
@@ -451,7 +618,9 @@ clio::run::TaskResume Runtime::MultiPutBlob(
     const clio::run::u32 rec_owner = OwnerOf(desc.tag_id_, desc.blob_name_);
     if (rec_owner != container_id_) {
       // Standing in for a dead owner: always hand back (#1130).
-      NoteHandoff(rec_owner, desc.tag_id_, desc.blob_name_, false);
+      NoteHandoff(rec_owner, desc.tag_id_, desc.blob_name_, false,
+                  (task->context_.op_flags_ & Context::kMetaBlob) != 0,
+                  desc.offset_ + desc.size_);
       continue;
     }
     NoteOwnerWrite(desc.tag_id_, desc.blob_name_);
@@ -469,6 +638,26 @@ clio::run::TaskResume Runtime::DelBlob(
   CLIO_TASK_BODY_BEGIN
   const TagId tag = task->tag_id_;
   const std::string name = task->blob_name_.str();
+  OwedHold hold;
+  if ((task->del_flags_ & clio::cte::core::kDelCacheCopyOnly) == 0 &&
+      OwedRound() && OwnerOf(tag, name) == container_id_) {
+    OwedOp op;
+    op.whole_ = op.delete_ = true;
+    bool lost = false;
+    CLIO_CO_AWAIT(AwaitOwed(tag, name, op, &hold, &lost));
+    if (lost) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
+  if (hold.Replacing()) {
+    bool fail = false;
+    CLIO_CO_AWAIT(TestReplace("delete", &fail));
+    if (fail) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kDelBlob,
                               task.template Cast<clio::run::Task>()));
   // A cache-copy invalidation touches only this node's cache copy.
@@ -483,7 +672,16 @@ clio::run::TaskResume Runtime::DelBlob(
     }
     CLIO_CO_RETURN;
   }
+  if (task->GetReturnCode() != 0) {
+    // "Not found" is as good as deleted. If the blob is still here, the
+    // delete failed: nothing a stand-in holds may be dropped for it.
+    auto sz = GetCoreClient()->AsyncGetBlobSize(
+        tag, name, clio::run::PoolQuery::Local(), 0);
+    CLIO_CO_AWAIT(sz);
+    if (sz->GetReturnCode() == 0) CLIO_CO_RETURN;
+  }
   NoteOwnerWrite(tag, name);
+  hold.Succeed();
   if (config_.remote_copies_ <= 0) CLIO_CO_RETURN;
   const clio::run::u32 n = NumContainers();
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n); ++i) {
@@ -502,6 +700,25 @@ clio::run::TaskResume Runtime::TruncateBlob(
   const TagId tag = task->tag_id_;
   const std::string name = task->blob_name_.str();
   const clio::run::u64 new_size = task->new_size_;
+  OwedHold hold;
+  if (OwedRound() && OwnerOf(tag, name) == container_id_) {
+    OwedOp op;
+    op.whole_ = new_size == 0;
+    bool lost = false;
+    CLIO_CO_AWAIT(AwaitOwed(tag, name, op, &hold, &lost));
+    if (lost) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
+  if (hold.Replacing()) {
+    bool fail = false;
+    CLIO_CO_AWAIT(TestReplace("truncate", &fail));
+    if (fail) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTruncateBlob,
                               task.template Cast<clio::run::Task>()));
   if (task->GetReturnCode() != 0) CLIO_CO_RETURN;
@@ -514,6 +731,7 @@ clio::run::TaskResume Runtime::TruncateBlob(
     CLIO_CO_RETURN;
   }
   NoteOwnerWrite(tag, name);
+  hold.Succeed();
   if (config_.remote_copies_ <= 0) CLIO_CO_RETURN;
   const clio::run::u32 n = NumContainers();
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n); ++i) {
@@ -556,7 +774,8 @@ clio::run::TaskResume Runtime::PushOne(HandoffEntry e, clio::run::u32 owner,
   if (e.deleted_) {
     auto d = Self()->AsyncDelBlob(e.tag_, e.name_, to_owner);
     CLIO_CO_AWAIT(d);
-    *ok = true;  // gone at the owner either way
+    // 1: the owner had no such blob. Anything else and it may still have it.
+    *ok = d->GetReturnCode() == 0 || d->GetReturnCode() == 1;
     CLIO_CO_RETURN;
   }
   // Read through THIS container's replication layer, not the raw core: a
@@ -616,6 +835,30 @@ clio::run::TaskResume Runtime::PushOne(HandoffEntry e, clio::run::u32 owner,
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::TestDelayPush(clio::run::u32 owner) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  static const double delay_ms = [] {
+    const char *e = std::getenv("CLIO_TEST_HANDOFF_PUSH_DELAY_MS");
+    return e != nullptr ? std::atof(e) : 0.0;
+  }();
+  if (delay_ms > 0) {
+    HLOG(kWarning, "replication: test hook delays the hand-back to container "
+         "{} by {} ms", owner, delay_ms);
+    const auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - t0 <
+           std::chrono::duration<double, std::milli>(delay_ms)) {
+      CLIO_CO_AWAIT(clio::run::yield(50000.0));
+    }
+    HLOG(kWarning, "replication: test hook: handing back to container {} now",
+         owner);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::PushHandoff(clio::run::u32 owner,
                                            clio::run::u32 *pushed) {
   CLIO_TASK_BODY_BEGIN
@@ -637,6 +880,7 @@ clio::run::TaskResume Runtime::PushHandoff(clio::run::u32 owner,
       for (auto &kv : it->second) work.push_back(kv);
     }
   }
+  if (!work.empty()) CLIO_CO_AWAIT(TestDelayPush(owner));
   for (const auto &w : work) {
     bool ok = false;
     CLIO_CO_AWAIT(PushOne(w.second, owner, &ok));
@@ -689,6 +933,12 @@ clio::run::TaskResume Runtime::AwaitHandback(const Context &ctx) {
 clio::run::TaskResume Runtime::HandoffPull(
     clio::run::shared_ptr<HandoffPullTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  if (task->list_only_ != 0) {
+    task->owed_ =
+        clio::run::priv::string(CTP_MALLOC, ListOwedTo(task->owner_));
+    task->return_code_ = 0;
+    CLIO_CO_RETURN;
+  }
   {
     // Test hook: answer a returning owner's pull this many ms late, so a
     // test can hold a live peer past the owner's bounded wait (#1285).
@@ -709,6 +959,7 @@ clio::run::TaskResume Runtime::HandoffPull(
   clio::run::u32 pushed = 0;
   CLIO_CO_AWAIT(PushHandoff(task->owner_, &pushed));
   task->pushed_ = pushed;
+  task->owed_ = clio::run::priv::string(CTP_MALLOC, ListOwedTo(task->owner_));
   task->return_code_ = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -747,6 +998,11 @@ clio::run::TaskResume Runtime::HandoffSweep(
     clio::run::shared_ptr<HandoffSweepTask> &task) {
   CLIO_TASK_BODY_BEGIN
   SettlePendingPulls();
+  NoteStandIns();
+  if (OwedRound()) {
+    std::lock_guard<std::mutex> g(owed_->mu_);
+    StepOwedLocked();
+  }
   std::vector<clio::run::u32> owners;
   {
     std::lock_guard<std::mutex> g(handoff_mu_);
@@ -764,22 +1020,7 @@ clio::run::TaskResume Runtime::HandoffSweep(
   {
     // Copy holders that missed mirrors while down, now back: re-copy those
     // blobs from this owner's primary.
-    std::vector<std::pair<clio::run::u32, std::vector<std::pair<TagId,
-                                                                std::string>>>>
-        todo;
-    {
-      std::lock_guard<std::mutex> g(remirror_mu_);
-      for (auto it = remirror_.begin(); it != remirror_.end();) {
-        if (!ContainerAlive(it->first)) {
-          ++it;
-          continue;
-        }
-        std::vector<std::pair<TagId, std::string>> blobs;
-        for (auto &kv : it->second) blobs.push_back(kv.second);
-        todo.emplace_back(it->first, std::move(blobs));
-        it = remirror_.erase(it);
-      }
-    }
+    auto todo = TakeDueRemirrors();
     for (auto &hb : todo) {
       clio::run::u32 done = 0;
       for (auto &b : hb.second) {
@@ -791,6 +1032,7 @@ clio::run::TaskResume Runtime::HandoffSweep(
           NoteRemirror(hb.first, b.first, b.second);  // next sweep
         }
       }
+      NoteRemirrorPass(hb.first, done, hb.second.size());
       HLOG(kInfo, "replication: re-copied {} of {} blob(s) to container {} "
            "that missed them while down", done, hb.second.size(), hb.first);
     }

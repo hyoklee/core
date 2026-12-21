@@ -57,7 +57,6 @@
 #include <clio_cte/core/core_config.h>
 #include <clio_cte/core/dpe/dpe.h>
 #include <clio_cte/core/core_tasks.h>
-#include <clio_cte/core/data_organizer/data_organizer.h>
 #include <clio_cte/core/shm_metadata_cache.h>
 #include <clio_cte/core/transaction_log.h>
 #include <clio_ctp/search/regex_search_engine.h>
@@ -89,6 +88,26 @@ struct CowCopyLink {
   clio::run::PoolId fault_pool_id_;       // pool that materialises the copy
   std::string fault_pool_name_;           // its name (kCowFaultPoolName)
   std::string fault_params_;              // the source tag NAME
+};
+
+/**
+ * A block's identity as the WAL records it (#1488): its target, offset and
+ * size. Two layouts agree on a block when these match.
+ */
+struct WalBlockKey {
+  clio::run::u32 bdev_major_ = 0;
+  clio::run::u32 bdev_minor_ = 0;
+  clio::run::u64 target_offset_ = 0;
+  clio::run::u64 size_ = 0;
+};
+
+/**
+ * A blob's identity in the WAL, for helpers that only see its BlobInfo
+ * (which does not carry its tag) but must log a record for it.
+ */
+struct BlobWalKey {
+  TagId tag_id_;                          // the blob's tag
+  const std::string *blob_name_;          // its name (caller-owned)
 };
 
 /**
@@ -234,6 +253,11 @@ public:
    */
   /** Blobs FlushMetadata serializes between yields to its worker. */
   static constexpr size_t kSnapshotYieldEvery = 256;
+  /**
+   * Tag, tag-xattr and name-binding entries FlushMetadata writes between
+   * yields (each is a few hundred bytes of copying, no token to take).
+   */
+  static constexpr size_t kSnapshotCheapYieldEvery = 4096;
 
   /** A PutBlob slower than this (ms) logs its per-phase times. */
   static constexpr double kSlowPutMs = 2000.0;
@@ -302,6 +326,40 @@ public:
                      const BlobInfo &blob_info);
 
   /**
+   * Where a put's block layout starts to differ from the layout before it
+   * (#1488): the length of the longest common prefix of the two layouts,
+   * comparing each block's target, offset and size.
+   * @param before the layout before the put (WalLayoutKeys of it)
+   * @param after the blob's blocks now
+   * @return index of the first block that changed (after.size() when none)
+   */
+  static size_t FirstChangedBlock(const std::vector<WalBlockKey> &before,
+                                  const clio::run::priv::vector<BlobBlock> &after);
+
+  /**
+   * The identity of each block of a layout, for FirstChangedBlock.
+   * @param blocks a blob's blocks
+   * @return one key per block
+   */
+  static std::vector<WalBlockKey> WalLayoutKeys(
+      const clio::run::priv::vector<BlobBlock> &blocks);
+
+  /**
+   * Log the layout a put left (#1488): the blocks from the first one the put
+   * changed (kExtendBlobTail), or the whole layout (kExtendBlob) when the
+   * first block changed. A small append to a long blob then logs one or two
+   * blocks, not all of them.
+   * @param tag_id the blob's tag
+   * @param blob_name the blob's name
+   * @param blob_info the blob, under its write token
+   * @param first index of the first changed block (FirstChangedBlock)
+   * @param wall_ns wall-clock ns of the content change (#796)
+   */
+  void LogPutLayout(const TagId &tag_id, const std::string &blob_name,
+                    const BlobInfo &blob_info, size_t first,
+                    clio::run::u64 wall_ns);
+
+  /**
    * fsync(2) for one tag on this container (Method::kSyncTag): sync the
    * devices holding the tag's blocks, then the WAL. A core is uniform in
    * durability, so there is nothing to move first; dirty volatile copies
@@ -332,6 +390,28 @@ public:
                                        clio::run::u64 &synced,
                                        clio::run::u32 &rc);
 
+  /**
+   * Make the allocator log of every non-volatile plain-bdev target durable
+   * (#1466). Called before every WAL sync: a WAL record names blocks the
+   * bdev allocated, so the allocation must be durable no later than the
+   * record, or a power-loss restart could hand those blocks out again. With
+   * this ordering the bdev's own periodic allocator-log sync is only a
+   * safety net and runs rarely (it stalled the tier's data writes).
+   * Targets of other modules (safe_bdev: different method ids) keep their
+   * own sync loops and are skipped.
+   * @param rc OUT 0, or kSyncIoRc if a flush did not complete
+   */
+  clio::run::TaskResume FlushTargetAllocLogs(clio::run::u32 &rc);
+
+  /**
+   * Run a blocking call (fsync, a WAL rewrite) on a helper thread while the
+   * task yields its worker, so the worker's other tasks keep running. For
+   * rare, long calls only (one thread per call).
+   * @param fn the call; its result is returned in ok
+   * @param ok OUT what fn returned
+   */
+  clio::run::TaskResume RunOffWorker(std::function<bool()> fn, bool &ok);
+
   clio::run::TaskResume ReclaimCacheReplica(const TagId &tag_id,
                                             const std::string &blob_name,
                                             clio::run::u64 &freed_bytes,
@@ -343,51 +423,13 @@ public:
   clio::run::TaskResume GetBlob(clio::run::shared_ptr<GetBlobTask> &task);
   /** Reorganize single blob (Method::kReorganizeBlob) - update score. */
   clio::run::TaskResume ReorganizeBlob(clio::run::shared_ptr<ReorganizeBlobTask> &task);
+  /** List blobs with their placement and access metadata (Method::kListBlobStats).
+   *  Read-only; the task's shard_id_/num_shards_ select a hash-partitioned slice. */
+  clio::run::TaskResume ListBlobStats(clio::run::shared_ptr<ListBlobStatsTask> &task);
   /** Evict lowest-score blobs off a tier until a byte budget is reclaimed
    *  (Method::kEvict). Dynamic resolves Local; each container reports its own share.
    *  A cluster-wide sweep passes Broadcast explicitly. */
   clio::run::TaskResume Evict(clio::run::shared_ptr<EvictTask> &task);
-  /** Store the organizer phase hint (Method::kReorganizeHint). Dynamic resolves Local;
-   *  the value itself is opaque here and interpreted by the organizer. */
-  clio::run::TaskResume ReorganizeHint(
-      clio::run::shared_ptr<ReorganizeHintTask> &task);
-
-  /**
-   * The phase hint last set by ReorganizeHint (0 until one is set). Read by
-   * DataOrganizer::Reorganize; the organizer owns the meaning of each value.
-   * @return the current hint
-   */
-  clio::run::i32 OrganizerHint() const {
-    return organizer_hint_.load(std::memory_order_relaxed);
-  }
-
-  /**
-   * How many periodic organizer replicas partition the blob space. An
-   * organizer that infers geometry from the blob count of a tag needs this
-   * to scale its hash-partitioned slice back up.
-   * @return organizer_tasks from the config, at least 1
-   */
-  clio::run::u32 OrganizerReplicas() const {
-    return std::max(1u, config_.organizer_.organizer_tasks_);
-  }
-
-  /**
-   * Capacity of the highest-scored storage tier, in bytes.
-   *
-   * Read from the configured storage devices rather than the live target
-   * list: capacities are fixed when a target registers, and config_ needs no
-   * lock, which matters because an organizer reads this from a coroutine on a
-   * worker. Returns 0 when no tier is configured.
-   * @return bytes the fastest tier can hold
-   */
-  clio::run::u64 FastTierCapacityBytes() const {
-    clio::run::u64 cap = 0;
-    float best = -1.0f;
-    for (const StorageDeviceConfig &d : storage_devices_) {
-      if (d.score_ > best) { best = d.score_; cap = d.capacity_limit_; }
-    }
-    return cap;
-  }
   clio::run::TaskResume MultiPutBlob(
       clio::run::shared_ptr<MultiPutBlobTask> &task);
   /** Record that a node holds a cached/replicated copy of a blob
@@ -397,9 +439,8 @@ public:
 
   /**
    * Rescore-and-move one blob without spawning a ReorganizeBlobTask (issue
-   * #738). This is the body shared by the ReorganizeBlob task handler and
-   * the internal data organizers, which call it directly from the periodic
-   * DynamicReorganize coroutine. Applies the configured
+   * #738). This is the body the ReorganizeBlob task handler runs for each
+   * blob, so every score path shares one movement mechanism. Applies the configured
    * score_difference_threshold (small deltas are a successful no-op).
    * @param tag_id Owning tag
    * @param blob_name Blob to rescore
@@ -410,26 +451,6 @@ public:
                                                const std::string &blob_name,
                                                float new_score,
                                                clio::run::u32 &rc);
-
-  /**
-   * Periodic internal data-organizer driver (Method::kDynamicReorganize).
-   * One-liner delegation: all organization logic lives in the configured
-   * DataOrganizer (issue #738).
-   */
-  clio::run::TaskResume DynamicReorganize(
-      clio::run::shared_ptr<DynamicReorganizeTask> &task);
-
-  /**
-   * Snapshot organizer-relevant metadata for this replica's partition of the
-   * local blob map. Partitioning hashes each blob's composite key modulo the
-   * configured organizer_tasks, so the `organizer_tasks` periodic replicas
-   * cover the blob space disjointly. Empty blobs are skipped (nothing to
-   * move).
-   * @param replica_id 0-based replica index of the calling organizer task
-   * @param out Filled with one entry per blob owned by this replica
-   */
-  void CollectOrganizerBlobStats(clio::run::u32 replica_id,
-                                 std::vector<OrganizerBlobStat> &out);
 
   /** Fully-POD, GPU-compatible blob handlers (issue #556). Thin wrappers over
    *  the *Impl<TaskT> templates above. */
@@ -515,10 +536,73 @@ public:
   /**
    * Apply one per-container name step (kBind ... kHomeNames) to this
    * container's binding table / tag name lists. Caller holds tag_names_mu_.
+   * A versioned step older than the newest change of its name applied here
+   * is dropped (answered kTnOk, nothing changed); see kNameVerNone.
    * @param r the step
    * @return its result record (op_ = TagNameResult)
    */
   TagNameOpRec ApplyNameStep(const TagNameOpRec &r);
+  /**
+   * ApplyNameStep for a name owner's steps (kBind, kUnbind, kLookup).
+   * @param r the step
+   * @return its result record
+   */
+  TagNameOpRec ApplyBindStep(const TagNameOpRec &r);
+  /**
+   * ApplyNameStep for a tag home's steps (kHomeAdd ... kHomeNames).
+   * @param r the step
+   * @return its result record
+   */
+  TagNameOpRec ApplyHomeStep(const TagNameOpRec &r);
+
+  /** The newest versioned change of one name applied here (#1519). */
+  struct NameVersion {
+    clio::run::u64 ver_ = 0;    ///< its version (see kNameVerNone)
+    clio::run::u64 at_ms_ = 0;  ///< steady ms it was applied (or restored)
+  };
+  /**
+   * Per-name versions this container applied, a removed name's included
+   * (its tombstone), under tag_names_mu_. An entry is dropped once it is
+   * kNameVersionTtlMs old, so the map holds at most the versioned changes
+   * of the last TTL: a change delayed longer than that (a holder down for
+   * longer) is no longer ordered against the ones before it.
+   */
+  std::unordered_map<std::string, NameVersion> name_vers_;
+  /** Steady ms of the last SweepNameVersions pass. */
+  clio::run::u64 name_vers_swept_ms_ = 0;
+  /** How long a name's version is kept after its last change (ms). */
+  static constexpr clio::run::u64 kNameVersionTtlMs = 600000;
+  /** How often SweepNameVersions drops expired versions (ms). */
+  static constexpr clio::run::u64 kNameVersionSweepMs = 10000;
+  /**
+   * Whether a step on `name` carrying version `ver` is older than the
+   * newest change of the name applied here. When it is not and `ver` is a
+   * real version (>= 2), records it (and WAL-logs it) as the newest.
+   * Caller holds tag_names_mu_.
+   * @param name the name the step changes
+   * @param ver the step's version (kNameVerNone: never stale)
+   * @return true to drop the step
+   */
+  bool NameStepStale(const std::string &name, clio::run::u64 ver);
+  /**
+   * Drop the versions older than kNameVersionTtlMs, at most once every
+   * kNameVersionSweepMs. Caller holds tag_names_mu_.
+   * @param now_ms the steady clock (ms)
+   */
+  void SweepNameVersions(clio::run::u64 now_ms);
+  /**
+   * WAL-log a name's newest applied version (TxnType::kNameVersion).
+   * @param name the name
+   * @param ver its version
+   */
+  void LogNameVersion(const std::string &name, clio::run::u64 ver);
+  /**
+   * Restore a name's version from the WAL or a snapshot (keeps the newer
+   * of it and what is held; restarts its TTL). Takes tag_names_mu_.
+   * @param name the name
+   * @param ver its version
+   */
+  void RestoreNameVersion(const std::string &name, clio::run::u64 ver);
   /**
    * Send per-container steps to the containers that hold their state: the
    * local group is applied inline, each remote group goes as one task.
@@ -804,6 +888,21 @@ private:
   ctp::priv::unordered_map_ll<TagId, std::shared_ptr<const std::vector<CowCopyLink>>>
       cow_links_;
   std::atomic<clio::run::u32> cow_link_count_{0};
+
+  // MAKE-ROOM GATE (#1459). A put that cannot be placed asks Evict to free
+  // droppable bytes, and Evict scans every blob in tag_blob_name_to_info_.
+  // When this container holds no droppable blobs that scan frees nothing,
+  // and a full tier then paid it on EVERY failed put -- several at once --
+  // holding the map lock across the scan. These let a failed put skip the
+  // scan while nothing has become droppable since the last empty one.
+  /** Bumped whenever a blob becomes droppable (put flag, restore, replay). */
+  std::atomic<clio::run::u64> droppable_gen_{1};
+  /** droppable_gen_ when a make-room evict last freed nothing (0: never). */
+  std::atomic<clio::run::u64> no_droppable_gen_{0};
+  /** Steady-clock ns of that empty evict, to re-check now and then. */
+  std::atomic<clio::run::u64> no_droppable_ns_{0};
+  /** One make-room evict per container at a time; others skip theirs. */
+  std::atomic<bool> make_room_busy_{false};
   ctp::priv::unordered_map_ll<std::string, std::shared_ptr<BlobInfo>>
       tag_blob_name_to_info_; // "tag_id.blob_name" -> BlobInfo
 
@@ -1001,17 +1100,6 @@ private:
   // ExtendBlob does not allocate a fresh DPE on every PutBlob.
   std::unique_ptr<DataPlacementEngine> dpe_;
 
-  // Internal data organizer — built once from config_ in Create() (issue
-  // #738). nullptr when config_.organizer_.name_ is "none"/unknown; the
-  // periodic DynamicReorganize task then degrades to a no-op.
-  std::unique_ptr<DataOrganizer> organizer_;
-
-  // Organizer phase hint set by ReorganizeHint (Method::kReorganizeHint).
-  // Atomic: written by the task handler on a worker, read by the periodic
-  // DynamicReorganize coroutine on possibly another worker. Meaning is
-  // organizer-defined; 0 means "no hint given".
-  std::atomic<clio::run::i32> organizer_hint_{0};
-
   // Restart flag: set by Restart() before calling Init()/Create()
   bool is_restart_ = false;
 
@@ -1034,12 +1122,6 @@ private:
                         const std::string &blob_name);
   clio::run::TaskResume RetryPendingInvals();
 
-  // Telemetry ring buffer for performance monitoring
-  static inline constexpr size_t kTelemetryRingSize = 1024; // Ring buffer size
-  std::unique_ptr<ctp::ipc::circular_mpsc_ring_buffer<CteTelemetry, ctp::ipc::MallocAllocator>> telemetry_log_;
-  std::atomic<std::uint64_t>
-      telemetry_counter_; // Atomic counter for logical time
-
   // Write-Ahead Transaction Logs (per-worker)
   std::vector<std::unique_ptr<TransactionLog>> blob_txn_logs_;
   std::vector<std::unique_ptr<TransactionLog>> tag_txn_logs_;
@@ -1054,6 +1136,8 @@ private:
   static constexpr uint8_t kSnapTagXattrEntry = 7;
   /** Snapshot entry: one name binding this container holds, [name][TagId]. */
   static constexpr uint8_t kSnapNameBindEntry = 8;
+  /** Snapshot entry: one name version (#1519), [name][u64 version]. */
+  static constexpr uint8_t kSnapNameVersionEntry = 9;
   /**
    * The container a Dynamic TagXattrTask goes to: the hash of its tag id.
    * @param tag_id the tag
@@ -1090,11 +1174,28 @@ private:
   bool HasTagXattrs(const TagId &tag_id);
   /**
    * Write every xattr section to a FlushMetadata snapshot, one
-   * kSnapTagXattrEntry record per tag.
+   * kSnapTagXattrEntry record per tag. Sections are copied a batch at a time
+   * under tag_xattr_mu_ and written outside it, yielding to the worker
+   * between batches: one copy of every section held the mutex -- and so
+   * every TagXattr (a filesystem's inode stores) -- for the whole copy.
+   * Every record logged before the caller read snapshot_seq is in its
+   * section when that section is copied; later records stay in the WAL.
    * @param ofs the snapshot being written
-   * @return number of sections written
+   * @param count OUT number of sections written
    */
-  size_t WriteTagXattrSnapshot(std::ofstream &ofs);
+  clio::run::TaskResume WriteTagXattrSnapshot(std::ofstream &ofs,
+                                              size_t &count);
+  /**
+   * Write the tag (kind 5), tag-xattr (kind 7, WriteTagXattrSnapshot) and
+   * name-binding (kind 8) entries of a FlushMetadata snapshot, in that order. Entries are copied under a shared scan of each
+   * map and written outside it, yielding to the worker every
+   * kSnapshotCheapYieldEvery entries: writing them inside an exclusive
+   * for_each held each map's write lock -- every tag lookup of the
+   * container -- for the whole pass (over a second with ~10^5 tags).
+   * @param ofs the snapshot being written
+   * @param count OUT number of entries written
+   */
+  clio::run::TaskResume WriteTagSnapshot(std::ofstream &ofs, size_t &count);
   /**
    * Install one tag's section read back from a snapshot, replacing any
    * section already held for it.
@@ -1244,8 +1345,12 @@ private:
   clio::run::TaskResume FreeBlocksByPool(const PoolBlocks &plan);
 
   /**
-   * After a blob's blocks are freed: tag size, maps, mirror, telemetry and
-   * the WAL record -- the tail DelBlob and planned tag deletion share.
+   * Unpublish a deleted blob: tag size, maps, mirror and the WAL record --
+   * the step DelBlob and planned tag deletion share. Call it BEFORE freeing
+   * the blob's blocks (the caller keeps the BlobInfo alive and holds its
+   * write token): a free is durable at once in the bdev's allocator log, so
+   * a delete record logged after it could be lost to a kill and the blob
+   * replayed onto reused extents (#1513).
    * @param tag_id    the blob's tag
    * @param blob_name the blob's name
    * @param blob_info the blob (still alive through the caller's shared_ptr)
@@ -1348,6 +1453,7 @@ private:
    * call.
    * @param error_code Output: 0 on success, allocator code otherwise
    * @param shortfall Output: bytes that could not be placed (see ExtendBlob)
+   * @param wal_key Optional WAL identity, forwarded to ResizeBlob (#1513)
    */
   clio::run::TaskResume PlaceBlobBytesOnce(BlobInfo &blob_info,
                                      clio::run::u32 put_flags,
@@ -1356,7 +1462,8 @@ private:
                                      int min_persistence_level,
                                      clio::run::u64 preallocate,
                                      clio::run::u32 &error_code,
-                                     clio::run::u64 &shortfall);
+                                     clio::run::u64 &shortfall,
+                                     const BlobWalKey *wal_key = nullptr);
 
   /**
    * Place a put's bytes, making room once if the tier is full.
@@ -1365,13 +1472,27 @@ private:
    * the shortfall from other expendable blobs and retries once. Any other
    * failure is returned as-is.
    * @param error_code Output: 0 on success, allocator code otherwise
+   * @param wal_key Optional WAL identity, forwarded to ResizeBlob (#1513)
    */
+  /** Make-room gate for a failed put (#1459): whether a droppable-only
+   *  evict could free anything, and if so claim the container's one scan.
+   *  @param gen droppable_gen_ read before the decision
+   *  @return true if the caller should run the evict (and must then call
+   *          NoteMakeRoomResult) */
+  bool MakeRoomWorthScanning(clio::run::u64 gen);
+
+  /** Record a make-room evict's result and release the scan claim.
+   *  @param gen droppable_gen_ read before the evict
+   *  @param reclaimed bytes it freed */
+  void NoteMakeRoomResult(clio::run::u64 gen, clio::run::u64 reclaimed);
+
   clio::run::TaskResume PlaceBlobBytes(BlobInfo &blob_info,
                                  clio::run::u32 put_flags,
                                  clio::run::u64 offset, clio::run::u64 size,
                                  float blob_score, int min_persistence_level,
                                  clio::run::u64 preallocate,
-                                 clio::run::u32 &error_code);
+                                 clio::run::u32 &error_code,
+                                 const BlobWalKey *wal_key = nullptr);
 
   /**
    * Undo the size growth of a PutBlob whose data write failed (issue #1059).
@@ -1404,11 +1525,38 @@ private:
    * @param error_code Output: 0 for success, non-zero for failure
    * @param min_persistence_level Minimum persistence level for target filtering
    * @param shortfall Optional output: see ExtendBlob.
+   * @param wal_key Optional: the blob's WAL identity. When set, a shrink logs
+   *        the kept layout (LogPutLayout) BEFORE freeing the dropped blocks, so
+   *        a kill between the free and the caller's own record cannot replay
+   *        the old layout onto extents reallocated meanwhile (#1513). Leave
+   *        it null for scratch BlobInfos that are not in the WAL.
    */
   clio::run::TaskResume ResizeBlob(BlobInfo &blob_info, clio::run::u64 new_size,
                              float blob_score, clio::run::u32 &error_code,
                              int min_persistence_level = 0,
-                             clio::run::u64 *shortfall = nullptr);
+                             clio::run::u64 *shortfall = nullptr,
+                             const BlobWalKey *wal_key = nullptr);
+
+  /**
+   * Whether a bdev target keeps its bytes across a restart (registered and
+   * not volatile).
+   * @param pool_id the target's pool
+   * @return true for a durable target
+   */
+  bool IsDurablePool(const clio::run::PoolId &pool_id);
+
+  /**
+   * Whether any of `blocks` lies on a durable target (IsDurablePool).
+   * @param blocks a block list (BlobBlock elements)
+   * @return true if one does
+   */
+  template <typename BlockList>
+  bool HasDurableBlock(const BlockList &blocks) {
+    for (const auto &b : blocks) {
+      if (IsDurablePool(b.bdev_client_.pool_id_)) return true;
+    }
+    return false;
+  }
 
   /**
    * Invalidate every registered remote cached copy of a blob (issue #886
@@ -1548,24 +1696,6 @@ private:
                                   bool is_write);
 
   /**
-   * Log telemetry data for CTE operations
-   * @param op Operation type
-   * @param off Offset within blob
-   * @param size Size of operation
-   * @param tag_id Tag ID involved
-   * @param mod_time Last modification time
-   * @param read_time Last read time
-   */
-  void LogTelemetry(CteOp op, size_t off, size_t size, const TagId &tag_id,
-                    const Timestamp &mod_time, const Timestamp &read_time);
-
-  /**
-   * Get telemetry queue size for monitoring
-   * @return Current number of entries in telemetry queue
-   */
-  size_t GetTelemetryQueueSize();
-
-  /**
    * Parse capacity string to bytes
    * @param capacity_str Capacity string (e.g., "1TB", "500GB", "100MB")
    * @return Capacity in bytes
@@ -1590,6 +1720,17 @@ private:
    */
   void ReplayTransactionLogs();
 
+  /**
+   * Apply one WAL record during replay (dispatch on its type).
+   * @param rec the record
+   * @param max_minor highest tag minor seen so far
+   * @param tags_replayed count of tag records applied
+   * @param blobs_replayed count of blob records applied
+   */
+  void ApplyWalRecord(const WalRecord &rec, clio::run::u32 &max_minor,
+                      clio::run::u32 &tags_replayed,
+                      clio::run::u32 &blobs_replayed);
+
   /** Apply one replayed kCreateTag record; bumps max_minor/tags_replayed. */
   void ApplyWalCreateTag(const std::vector<char> &payload,
                          clio::run::u32 &max_minor,
@@ -1602,6 +1743,11 @@ private:
    *  canonical name + alias list (rename / hard link / unlink survival). */
   void ApplyWalSetTagIdentity(const std::vector<char> &payload,
                              clio::run::u32 &tags_replayed);
+  /**
+   * Apply one replayed kNameVersion record.
+   * @param payload the record's payload
+   */
+  void ApplyWalNameVersion(const std::vector<char> &payload);
   /** Apply one replayed kBindName (bind) or kUnbindName (unbind) record. */
   void ApplyWalBindName(const std::vector<char> &payload, bool unbind);
   /**
@@ -1614,6 +1760,17 @@ private:
    *  transform/droppable/replica/block state already seen for this key. */
   void ApplyWalCreateNewBlob(const std::vector<char> &payload,
                              clio::run::u32 &blobs_replayed);
+  /**
+   * Apply one replayed kExtendBlobTail record (#1488): keep the blob's
+   * first first_ blocks, replace the rest with the record's. A blob that
+   * came back with fewer than first_ blocks (a volatile block was dropped
+   * before them) keeps what it has; the rest is counted as lost.
+   * @param payload the record
+   * @param blobs_replayed incremented
+   */
+  void ApplyWalExtendBlobTail(const std::vector<char> &payload,
+                              clio::run::u32 &blobs_replayed);
+
   /** Apply one replayed kExtendBlob record (full primary-block replacement,
    *  volatile targets filtered out). */
   void ApplyWalExtendBlob(const std::vector<char> &payload,
@@ -1652,7 +1809,7 @@ private:
 
   /**
    * Register the graceful-stop hook that marks this core as stopping
-   * (stopping_), so the organizer starts no new tier moves while the stop
+   * (stopping_), so no new tier moves start while the stop
    * drain finishes the ones in flight. Removed again by Destroy. The core
    * moves no data at stop: flushing dirty volatile data is the write-back
    * cache's stop hook.
@@ -1662,12 +1819,18 @@ private:
   /** fsync, close and drop every WAL shard (teardown). */
   void SyncAndCloseLogs();
 
-  /** fsync every WAL shard, leaving them open (a per-pool destroy). */
-  void SyncLogs();
+  /**
+   * fsync every WAL shard, leaving them open (a per-pool destroy, the
+   * periodic flush, fsync verbs). Every shard is synced even after one
+   * fails.
+   * @return true when every shard is durable; false when any sync failed
+   *         now or earlier (TransactionLog::Sync is sticky, #1443)
+   */
+  bool SyncLogs();
 
   /** RuntimeManager stop-hook id (0 = none registered). */
   clio::run::u64 stop_hook_id_ = 0;
-  /** Set first thing by the stop hook (#1137): the organizer starts no new
+  /** Set first thing by the stop hook (#1137): no new
    *  tier moves once the runtime is stopping, so the stop drain can finish
    *  the ones already in flight instead of tearing them off mid-write. */
   /** Physical bytes held by node-local cache copies (REPLICA_CACHE), as of
@@ -1707,22 +1870,6 @@ private:
    * @return number of cache copies dropped
    */
   size_t DropRestoredCacheReplicas();
-
-  /**
-   * Retrieve telemetry entries for analysis (non-destructive peek)
-   * @param entries Vector to store retrieved entries
-   * @param max_entries Maximum number of entries to retrieve
-   * @return Number of entries actually retrieved
-   */
-  size_t GetTelemetryEntries(std::vector<CteTelemetry> &entries,
-                             size_t max_entries = 100);
-
-  /**
-   * Poll telemetry log (Method::kPollTelemetryLog)
-   * @param task PollTelemetryLog task containing parameters and results
-   * @param rctx Runtime context for task execution
-   */
-  clio::run::TaskResume PollTelemetryLog(clio::run::shared_ptr<PollTelemetryLogTask> &task);
 
   /**
    * Get blob score operation - returns the score of a blob

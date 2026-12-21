@@ -245,11 +245,7 @@ struct CreateParams {
     //
     // cache_keys_ flows back on the OUT path: the server writes it into
     // chimod_params_ at the end of Create (and in FillExistingCreate).
-    ar(config_.performance_.stat_targets_period_ms_,
-       config_.organizer_.name_,
-       config_.organizer_.organizer_tasks_,
-       config_.organizer_.period_ms_,
-       cache_keys_);
+    ar(config_.performance_.stat_targets_period_ms_, cache_keys_);
   }
 
   /**
@@ -706,6 +702,7 @@ struct GetTargetInfoTask : public clio::run::Task {
   OUT clio::run::u64 bytes_written_;    // Bytes written to target
   OUT clio::run::u64 ops_read_;         // Read operations
   OUT clio::run::u64 ops_written_;      // Write operations
+  OUT clio::run::u64 capacity_;         // Total (max) capacity in bytes, fixed at register
 
   // SHM constructor
   GetTargetInfoTask()
@@ -716,7 +713,8 @@ struct GetTargetInfoTask : public clio::run::Task {
         bytes_read_(0),
         bytes_written_(0),
         ops_read_(0),
-        ops_written_(0) {}
+        ops_written_(0),
+        capacity_(0) {}
 
   // Emplace constructor
   CTP_CROSS_FUN explicit GetTargetInfoTask(const clio::run::TaskId &task_id,
@@ -730,7 +728,8 @@ struct GetTargetInfoTask : public clio::run::Task {
         bytes_read_(0),
         bytes_written_(0),
         ops_read_(0),
-        ops_written_(0) {
+        ops_written_(0),
+        capacity_(0) {
     task_id_ = task_id;
     pool_id_ = pool_id;
     method_ = Method::kGetTargetInfo;
@@ -754,7 +753,7 @@ struct GetTargetInfoTask : public clio::run::Task {
   CTP_CROSS_FUN void SerializeOut(Archive &ar) {
     Task::SerializeOut(ar);
     ar(target_score_, remaining_space_, bytes_read_, bytes_written_, ops_read_,
-       ops_written_);
+       ops_written_, capacity_);
   }
 
   /**
@@ -769,6 +768,7 @@ struct GetTargetInfoTask : public clio::run::Task {
     bytes_written_ = other->bytes_written_;
     ops_read_ = other->ops_read_;
     ops_written_ = other->ops_written_;
+    capacity_ = other->capacity_;
   }
 
   /**
@@ -792,6 +792,7 @@ struct GetTargetInfoTask : public clio::run::Task {
     bytes_written_ += replica->bytes_written_;
     ops_read_ += replica->ops_read_;
     ops_written_ += replica->ops_written_;
+    capacity_ += replica->capacity_;
   }
 };
 
@@ -2189,6 +2190,12 @@ struct Context {
    *  not happen -- and a later ReorganizeBlob to that score would see no difference and leave the blob where it
    *  is (a page promoted to a fast tier, then written back, could never be demoted). */
   static constexpr clio::run::u32 kKeepScore = 1u << 10;
+  /** kBypassShmCache -- keep THIS put or get out of the shm cache segment.
+   *  The client skips the segment and sends a task; the shm cache treats any
+   *  op flag as a non-plain operation, so it drains the blob's buffered
+   *  ranges, drops its copy and forwards the operation down the chain, and
+   *  the data is not held twice. Other layers ignore the bit. */
+  static constexpr clio::run::u32 kBypassShmCache = 1u << 11;
 
   /**
    * Fault-handler parameters (checkpointing / lazy copy). When the core
@@ -2410,6 +2417,16 @@ GLOBAL_CROSS_CONST clio::run::u32 kCtePutReplace = 0x1u;
 GLOBAL_CROSS_CONST clio::run::u32 kCtePrefetchHint = 0x80000000u;
 
 /**
+ * PutBlob hint, shm cache only: the caller guarantees that no copy of this
+ * blob exists anywhere -- not below the cache, not on another node -- and
+ * that no other put of it has started. The cache may then answer every read
+ * of the blob from its own bytes (zeros where nothing was written) instead
+ * of asking the chain (#1550). A put that takes the task path has the hint
+ * stripped first, so the core never sees it.
+ */
+GLOBAL_CROSS_CONST clio::run::u32 kCtePutNewBlob = 0x40000000u;
+
+/**
  * kCtePutDroppable: this blob's bytes are EXPENDABLE -- a cache copy of data
  * that is authoritative elsewhere, which the tier may discard at any time.
  *
@@ -2462,47 +2479,6 @@ GLOBAL_CROSS_CONST clio::run::u32 kCteInvalidDurabilityRc = 15;
 /** RegisterTarget / SetDurability return code: a volatile bdev cannot back a
  *  persistent core (the registration or the mode change is refused). */
 GLOBAL_CROSS_CONST clio::run::u32 kCteVolatileTargetRc = 16;
-
-/**
- * CTE Telemetry data structure for performance monitoring
- */
-struct CteTelemetry {
-  CteOp op_;                    // Operation type
-  size_t off_;                  // Offset within blob (for Put/Get operations)
-  size_t size_;                 // Size of operation (for Put/Get operations)
-  TagId tag_id_;                // Tag ID involved
-  Timestamp mod_time_;          // Last modification time
-  Timestamp read_time_;         // Last read time
-  std::uint64_t logical_time_;  // Logical time for ordering telemetry entries
-
-  CteTelemetry()
-      : op_(CteOp::kPutBlob),
-        off_(0),
-        size_(0),
-        tag_id_(TagId::GetNull()),
-        mod_time_(0),
-        read_time_(0),
-        logical_time_(0) {}
-
-#if CTP_IS_HOST
-  CteTelemetry(CteOp op, size_t off, size_t size, const TagId &tag_id,
-               const Timestamp &mod_time, const Timestamp &read_time,
-               std::uint64_t logical_time = 0)
-      : op_(op),
-        off_(off),
-        size_(size),
-        tag_id_(tag_id),
-        mod_time_(mod_time),
-        read_time_(read_time),
-        logical_time_(logical_time) {}
-
-  // Serialization support for cereal
-  template <class Archive>
-  void serialize(Archive &ar) {
-    ar(op_, off_, size_, tag_id_, mod_time_, read_time_, logical_time_);
-  }
-#endif
-};
 
 /**
  * GetOrCreateTag task - Get or create a tag for blob grouping
@@ -3367,51 +3343,6 @@ struct EvictTask : public clio::run::Task {
 };
 
 /**
- * ReorganizeHintTask (Method::kReorganizeHint) - set the organizer phase hint.
- *
- * The application tells the data organizer which phase of its algorithm it is
- * in. The hint is a bare integer with no meaning to the CTE core itself: it is
- * stored in Runtime::organizer_hint_ and handed to DataOrganizer::Reorganize
- * through Runtime::OrganizerHint(), and a specific organizer decides what a
- * value means (e.g. "streaming pass" vs "random access", or the current
- * iteration). Broadcast so every container carries the same hint; no output.
- */
-struct ReorganizeHintTask : public clio::run::Task {
-  IN clio::run::i32 hint_;   // Opaque phase indicator; meaning is the organizer's
-  // SHM constructor
-  ReorganizeHintTask() : clio::run::Task(), hint_(0) {}
-  // Emplace constructor
-  CTP_CROSS_FUN explicit ReorganizeHintTask(const clio::run::TaskId &task_id,
-                                            const clio::run::PoolId &pool_id,
-                                            const clio::run::PoolQuery &pool_query,
-                                            clio::run::i32 hint)
-      : clio::run::Task(task_id, pool_id, pool_query, Method::kReorganizeHint),
-        hint_(hint) {
-    task_id_ = task_id;
-    pool_id_ = pool_id;
-    method_ = Method::kReorganizeHint;
-    task_flags_.Clear();
-    pool_query_ = pool_query;
-  }
-  template <typename Archive>
-  CTP_CROSS_FUN void SerializeIn(Archive &ar) {
-    Task::SerializeIn(ar);
-    ar(hint_);
-  }
-  template <typename Archive>
-  CTP_CROSS_FUN void SerializeOut(Archive &ar) {
-    Task::SerializeOut(ar);
-  }
-  void Copy(const ctp::ipc::FullPtr<ReorganizeHintTask> &other) {
-    Task::Copy(other.template Cast<Task>());
-    hint_ = other->hint_;   // every IN field: this is the per-replica duplication path
-  }
-  /** Broadcast aggregation: nothing to merge, every shard stored the same hint. */
-  void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
-    Task::AggregateOut(other_base);
-  }
-};
-/**
  * MultiPutBlobTask (issue #862) - batched multi-blob put.
  *
  * Carries up to ~64 whole-value puts to DIFFERENT blobs in ONE task: all
@@ -3428,6 +3359,16 @@ struct ReorganizeHintTask : public clio::run::Task {
  * The destructor frees data_ when TASK_DATA_OWNER is set (client-side
  * staging ownership, same contract as PutBlobTask).
  */
+/**
+ * Routing blob name (route_blob_) of a MultiPutBlob that lands a write-back
+ * cache's flushed ranges on their owner (cache_base). An interposer between
+ * the write-back cache's flush_pool and its persistent chain must pass such
+ * a batch down unchanged: absorbing it as a new write (the shm cache in data
+ * mode) would send it back to the write-back cache as dirty data, forever,
+ * and it would never reach persistent storage.
+ */
+inline constexpr const char kCacheLandBlob[] = "\x01" "cache_base.land";
+
 struct MultiPutDesc {
   TagId tag_id_;
   std::string blob_name_;
@@ -5098,6 +5039,26 @@ constexpr clio::run::u64 kTnMustExist = 2;
 /** kHomeUnlink flag: POSIX unlink (keep the tag while another name is left). */
 constexpr clio::run::u64 kTnPosix = 4;
 
+/**
+ * Name versions (TagNameOpRec::ver_, #1519). A publisher whose name changes
+ * can reach the core from more than one sender stamps each change with a
+ * version that grows, per name, in the order the changes were made. Every
+ * container that holds a name's state remembers the newest version it
+ * applied for that name -- a removed name keeps it as a tombstone -- and
+ * drops a step older than that, so a change that arrives late can no
+ * longer undo a newer one (a late add resurrecting a renamed-away name).
+ *
+ *  - 0 (kNameVerNone): unversioned; applied as is, remembers nothing.
+ *  - 1 (kNameVerFirst): the name's first change (a create's add, or a
+ *    re-publication of a name that exists): dropped when any versioned
+ *    change of the name was applied, remembers nothing.
+ *  - >= 2: a versioned change; dropped when an older-than-applied one,
+ *    remembered otherwise.
+ */
+constexpr clio::run::u64 kNameVerNone = 0;
+/** See kNameVerNone: a name's first change (create / re-publication). */
+constexpr clio::run::u64 kNameVerFirst = 1;
+
 /** Step results (TagNameOpRec::op_ of a result record). */
 enum TagNameResult : clio::run::u32 {
   kTnOk = 0,        ///< applied; tag_ = the tag now bound / affected
@@ -5130,17 +5091,20 @@ inline clio::run::u32 NameHash(const std::string &name) {
 
 /**
  * Append one tag-name operation to an UpdateTagNames batch.
- * Record: [u32 op][u32 major][u32 minor][u64 flags][u32 len][name][u32 len][name2]
+ * Record: [u32 op][u32 major][u32 minor][u64 flags][u64 ver]
+ *         [u32 len][name][u32 len][name2]
  * @param out batch buffer
  * @param op operation
  * @param tag tag id
  * @param flags kTn* flags (kTnMustExist on kAddName; step flags); 0 for none
  * @param name tag name
  * @param name2 new tag name (kRename / kHomeRename only)
+ * @param ver the change's name version (kNameVerNone: unversioned)
  */
 inline void EncodeTagNameOp(std::string *out, TagNameOp op, const TagId &tag,
                             clio::run::u64 flags, const std::string &name,
-                            const std::string &name2 = std::string()) {
+                            const std::string &name2 = std::string(),
+                            clio::run::u64 ver = kNameVerNone) {
   auto put32 = [out](clio::run::u32 v) {
     out->append(reinterpret_cast<const char *>(&v), sizeof(v));
   };
@@ -5148,6 +5112,7 @@ inline void EncodeTagNameOp(std::string *out, TagNameOp op, const TagId &tag,
   put32(tag.major_);
   put32(tag.minor_);
   out->append(reinterpret_cast<const char *>(&flags), sizeof(flags));
+  out->append(reinterpret_cast<const char *>(&ver), sizeof(ver));
   put32(static_cast<clio::run::u32>(name.size()));
   out->append(name);
   put32(static_cast<clio::run::u32>(name2.size()));
@@ -5159,6 +5124,7 @@ struct TagNameOpRec {
   TagNameOp op_ = TagNameOp::kAddName;
   TagId tag_;
   clio::run::u64 flags_ = 0;  ///< kTn* flags; a kBind result: the displaced tag
+  clio::run::u64 ver_ = kNameVerNone;  ///< name version (see kNameVerNone)
   std::string name_;
   std::string name2_;
 };
@@ -5190,7 +5156,8 @@ inline bool DecodeTagNameOps(const char *data, size_t len,
     TagNameOpRec r;
     clio::run::u32 op = 0;
     if (!get(&op, 4) || !get(&r.tag_.major_, 4) || !get(&r.tag_.minor_, 4) ||
-        !get(&r.flags_, 8) || !get_str(&r.name_) || !get_str(&r.name2_)) {
+        !get(&r.flags_, 8) || !get(&r.ver_, 8) || !get_str(&r.name_) ||
+        !get_str(&r.name2_)) {
       return false;
     }
     r.op_ = static_cast<TagNameOp>(op);
@@ -5264,86 +5231,6 @@ struct UpdateTagNamesTask : public clio::run::Task {
     applied_ += other->applied_;
     results_ = clio::run::priv::string(
         CLIO_PRIV_ALLOC, results_.str() + other->results_.str());
-  }
-};
-
-/**
- * PollTelemetryLog task - Poll telemetry log with minimum logical time filter
- */
-struct PollTelemetryLogTask : public clio::run::Task {
-  IN std::uint64_t minimum_logical_time_;        // Minimum logical time filter
-  OUT std::uint64_t last_logical_time_;          // Last logical time scanned
-  OUT clio::run::priv::vector<CteTelemetry> entries_;  // Retrieved telemetry entries
-
-  // SHM constructor
-  PollTelemetryLogTask()
-      : clio::run::Task(),
-        minimum_logical_time_(0),
-        last_logical_time_(0),
-        entries_(CLIO_PRIV_ALLOC) {}
-
-  // Emplace constructor
-  CTP_CROSS_FUN explicit PollTelemetryLogTask(
-      const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
-      const clio::run::PoolQuery &pool_query, std::uint64_t minimum_logical_time)
-      : clio::run::Task(task_id, pool_id, pool_query, Method::kPollTelemetryLog),
-        minimum_logical_time_(minimum_logical_time),
-        last_logical_time_(0),
-        entries_(CLIO_PRIV_ALLOC) {
-    task_id_ = task_id;
-    pool_id_ = pool_id;
-    method_ = Method::kPollTelemetryLog;
-    task_flags_.Clear();
-    pool_query_ = pool_query;
-  }
-
-  /**
-   * Serialize IN and INOUT parameters
-   */
-  template <typename Archive>
-  CTP_CROSS_FUN void SerializeIn(Archive &ar) {
-    Task::SerializeIn(ar);
-    ar(minimum_logical_time_);
-  }
-
-  /**
-   * Serialize OUT and INOUT parameters
-   */
-  template <typename Archive>
-  CTP_CROSS_FUN void SerializeOut(Archive &ar) {
-    Task::SerializeOut(ar);
-    ar(last_logical_time_, entries_);
-  }
-
-  /**
-   * Copy from another PollTelemetryLogTask
-   */
-  void Copy(const ctp::ipc::FullPtr<PollTelemetryLogTask> &other) {
-    // Copy base Task fields
-    Task::Copy(other.template Cast<Task>());
-    minimum_logical_time_ = other->minimum_logical_time_;
-    last_logical_time_ = other->last_logical_time_;
-    entries_ = other->entries_;
-  }
-
-  /**
-   * AggregateOut replica results into this task
-   * @param other Pointer to the replica task to aggregate from
-   */
-  void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
-    Task::AggregateOut(other_base);
-    // OUT fields ONLY -- never Copy() (issue #915): a whole-task assignment
-    // destroys this ORIGIN's identity and re-assigns IN shm members across
-    // allocator segments. See Task::AggregateOut for the full contract.
-    auto replica = other_base.template Cast<PollTelemetryLogTask>();
-    // The log is partitioned per node: concatenate the entries and keep the
-    // highest logical time any replica scanned to.
-    if (replica->last_logical_time_ > last_logical_time_) {
-      last_logical_time_ = replica->last_logical_time_;
-    }
-    for (size_t i = 0; i < replica->entries_.size(); ++i) {
-      entries_.push_back(replica->entries_[i]);
-    }
   }
 };
 
@@ -6260,6 +6147,104 @@ struct ListLocalBlobsTask : public clio::run::Task {
   }
 };
 
+/**
+ * ListBlobStatsTask (Method::kListBlobStats) - read-only snapshot of the
+ * per-blob placement and access metadata a reorganization policy scores from.
+ *
+ * Runs on the containers the PoolQuery reaches (a reorganizer uses Local, so
+ * it sees its own container's map). Blobs are filtered to the slice
+ * `std::hash(key) % num_shards_ == shard_id_`, so `num_shards_` cooperating
+ * callers partition the blob space disjointly without each receiving the
+ * whole map. num_shards_ of 0 or 1 returns every blob. Empty blobs and blobs
+ * whose access timestamps are both still zero are skipped: a zero is a
+ * sentinel, not a point in time (see the #792 note in the frecency policy).
+ * The output vectors are parallel, one entry per blob.
+ */
+struct ListBlobStatsTask : public clio::run::Task {
+  IN clio::run::u32 shard_id_;          ///< Slice this caller owns
+  IN clio::run::u32 num_shards_;        ///< Number of cooperating slices
+  OUT std::vector<clio::run::u64> tag_ids_;      ///< packed (major << 32 | minor)
+  OUT std::vector<std::string> tag_names_;       ///< canonical name ("" if gone)
+  OUT std::vector<std::string> blob_names_;      ///< blob name within the tag
+  OUT std::vector<float> scores_;                ///< current placement score
+  OUT std::vector<clio::run::u64> last_modified_;  ///< steady-clock ns
+  OUT std::vector<clio::run::u64> last_read_;      ///< steady-clock ns
+  OUT std::vector<clio::run::u64> access_counts_;  ///< Put+Get data ops
+  OUT std::vector<clio::run::u64> sizes_;          ///< logical size in bytes
+
+  /** SHM default constructor */
+  ListBlobStatsTask() : clio::run::Task(), shard_id_(0), num_shards_(1) {}
+
+  /**
+   * Emplace constructor
+   * @param task_id Unique task identifier
+   * @param pool_id Core pool the task is addressed to
+   * @param pool_query Routing (the reorganizer always passes Local)
+   * @param shard_id Slice index owned by the caller, in [0, num_shards)
+   * @param num_shards Number of cooperating slices (0 is treated as 1)
+   */
+  CTP_CROSS_FUN explicit ListBlobStatsTask(
+      const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
+      const clio::run::PoolQuery &pool_query, clio::run::u32 shard_id,
+      clio::run::u32 num_shards)
+      : clio::run::Task(task_id, pool_id, pool_query, Method::kListBlobStats),
+        shard_id_(shard_id),
+        num_shards_(num_shards) {
+    task_id_ = task_id;
+    pool_id_ = pool_id;
+    method_ = Method::kListBlobStats;
+    task_flags_.Clear();
+    pool_query_ = pool_query;
+  }
+
+  /** Serialize IN and INOUT parameters */
+  template <typename Archive>
+  CTP_CROSS_FUN void SerializeIn(Archive &ar) {
+    Task::SerializeIn(ar);
+    ar(shard_id_, num_shards_);
+  }
+
+  /** Serialize OUT and INOUT parameters */
+  template <typename Archive>
+  CTP_CROSS_FUN void SerializeOut(Archive &ar) {
+    Task::SerializeOut(ar);
+    ar(tag_ids_, tag_names_, blob_names_, scores_, last_modified_, last_read_,
+       access_counts_, sizes_);
+  }
+
+  /** Copy from another ListBlobStatsTask */
+  void Copy(const ctp::ipc::FullPtr<ListBlobStatsTask> &other) {
+    Task::Copy(other.template Cast<Task>());
+    shard_id_ = other->shard_id_;
+    num_shards_ = other->num_shards_;
+    tag_ids_ = other->tag_ids_;
+    tag_names_ = other->tag_names_;
+    blob_names_ = other->blob_names_;
+    scores_ = other->scores_;
+    last_modified_ = other->last_modified_;
+    last_read_ = other->last_read_;
+    access_counts_ = other->access_counts_;
+    sizes_ = other->sizes_;
+  }
+
+  /** AggregateOut: concatenate the per-container lists (parallel order kept). */
+  void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
+    Task::AggregateOut(other_base);
+    auto other = other_base.template Cast<ListBlobStatsTask>();
+    auto append = [](auto &dst, const auto &src) {
+      dst.insert(dst.end(), src.begin(), src.end());
+    };
+    append(tag_ids_, other->tag_ids_);
+    append(tag_names_, other->tag_names_);
+    append(blob_names_, other->blob_names_);
+    append(scores_, other->scores_);
+    append(last_modified_, other->last_modified_);
+    append(last_read_, other->last_read_);
+    append(access_counts_, other->access_counts_);
+    append(sizes_, other->sizes_);
+  }
+};
+
 /** TagXattrTask::op_: insert or replace one key. */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrSet = 0;
 /** TagXattrTask::op_: read one key (found_ says whether it exists). */
@@ -6414,6 +6399,13 @@ struct SyncTagTask : public clio::run::Task {
    *  than the start of a file's unsynced window means that node may have
    *  accepted, and lost, some of its unsynced bytes (issue #1133). */
   OUT clio::run::u64 liveness_change_ns_;
+  /** How long before it answered (ns, its own clock) each container's
+   *  runtime last declared a peer dead, dated to when that peer was last
+   *  heard from; the min over containers, ~0 when none ever died. A
+   *  DURATION, so a caller places the change on its own clock (its receive
+   *  time minus this, which can only make the change look later) instead
+   *  of comparing another node's wall clock with its own (#1494). */
+  OUT clio::run::u64 liveness_age_ns_;
 
   /** SHM default constructor */
   SyncTagTask()
@@ -6425,7 +6417,8 @@ struct SyncTagTask : public clio::run::Task {
         blobs_moved_(0),
         bdevs_synced_(0),
         containers_(0),
-        liveness_change_ns_(0) {}
+        liveness_change_ns_(0),
+        liveness_age_ns_(~0ull) {}
 
   /** Emplace constructor */
   CTP_CROSS_FUN explicit SyncTagTask(const clio::run::TaskId &task_id,
@@ -6441,7 +6434,8 @@ struct SyncTagTask : public clio::run::Task {
         blobs_moved_(0),
         bdevs_synced_(0),
         containers_(0),
-        liveness_change_ns_(0) {
+        liveness_change_ns_(0),
+        liveness_age_ns_(~0ull) {
     task_id_ = task_id;
     pool_id_ = pool_id;
     method_ = Method::kSyncTag;
@@ -6460,7 +6454,8 @@ struct SyncTagTask : public clio::run::Task {
   template <typename Archive>
   CTP_CROSS_FUN void SerializeOut(Archive &ar) {
     Task::SerializeOut(ar);
-    ar(deferred_, blobs_moved_, bdevs_synced_, containers_, liveness_change_ns_);
+    ar(deferred_, blobs_moved_, bdevs_synced_, containers_, liveness_change_ns_,
+       liveness_age_ns_);
   }
 
   /** Copy from another SyncTagTask */
@@ -6474,10 +6469,11 @@ struct SyncTagTask : public clio::run::Task {
     bdevs_synced_ = other->bdevs_synced_;
     containers_ = other->containers_;
     liveness_change_ns_ = other->liveness_change_ns_;
+    liveness_age_ns_ = other->liveness_age_ns_;
   }
 
   /** AggregateOut: sums the counts; deferred if any container defers;
-   *  the latest liveness change. */
+   *  the latest liveness change (and the youngest age). */
   void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
     Task::AggregateOut(other_base);
     auto replica = other_base.template Cast<SyncTagTask>();
@@ -6488,63 +6484,16 @@ struct SyncTagTask : public clio::run::Task {
     if (replica->liveness_change_ns_ > liveness_change_ns_) {
       liveness_change_ns_ = replica->liveness_change_ns_;
     }
-  }
-};
-
-/**
- * DynamicReorganizeTask - Periodic driver for the internal data organizer
- * (issue #738).
- *
- * Spawned `organizer_tasks` times from Create() when an organizer is
- * configured; each firing delegates to the configured DataOrganizer:
- * organizer->Reorganize(this, task->replica_id_). replica_id_ identifies
- * which of the parallel organizer replicas this task is (0-based) so the
- * organizer can partition the blob space across replicas.
- */
-struct DynamicReorganizeTask : public clio::run::Task {
-  IN clio::run::u32 replica_id_;  // 0-based organizer replica index
-
-  /** SHM default constructor */
-  DynamicReorganizeTask() : clio::run::Task(), replica_id_(0) {}
-
-  /** Emplace constructor */
-  CTP_CROSS_FUN explicit DynamicReorganizeTask(
-      const clio::run::TaskId &task_node, const clio::run::PoolId &pool_id,
-      const clio::run::PoolQuery &pool_query, clio::run::u32 replica_id = 0)
-      : clio::run::Task(task_node, pool_id, pool_query,
-                        Method::kDynamicReorganize),
-        replica_id_(replica_id) {
-    task_id_ = task_node;
-    pool_id_ = pool_id;
-    method_ = Method::kDynamicReorganize;
-    task_flags_.Clear();
-    pool_query_ = pool_query;
-  }
-
-  template <typename Archive>
-  CTP_CROSS_FUN void SerializeIn(Archive &ar) {
-    Task::SerializeIn(ar);
-    ar(replica_id_);
-  }
-
-  template <typename Archive>
-  CTP_CROSS_FUN void SerializeOut(Archive &ar) {
-    Task::SerializeOut(ar);
-    // No output parameters (return_code_ handled by base class)
-  }
-
-  void Copy(const ctp::ipc::FullPtr<DynamicReorganizeTask> &other) {
-    Task::Copy(other.template Cast<Task>());
-    replica_id_ = other->replica_id_;
-  }
-
-  void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
-    Task::AggregateOut(other_base);
-    // OUT fields ONLY -- never Copy() (issue #915): a whole-task assignment
-    // destroys this ORIGIN's identity and re-assigns IN shm members across
-    // allocator segments. See Task::AggregateOut for the full contract.
-    // This task declares no OUT fields, so the base call above (return code +
-    // completer) is the entire merge.
+    if (replica->liveness_age_ns_ < liveness_age_ns_) {
+      liveness_age_ns_ = replica->liveness_age_ns_;
+    }
+    // This runtime may have learned only from this very reply that its
+    // sender restarted, after every container (the sender included, which
+    // knows nothing of its old process) had stamped its answer.
+    auto *ipc = CLIO_CPU_IPC;
+    if (ipc != nullptr) {
+      liveness_age_ns_ = std::min(liveness_age_ns_, ipc->LivenessAgeNs());
+    }
   }
 };
 

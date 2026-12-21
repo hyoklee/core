@@ -842,8 +842,9 @@ void IpcManager::ClientFinalize() {
 #if CTP_IS_HOST
   if (shm_recv_running_.load()) {
     shm_recv_running_.store(false);
-    // Wake it if parked so the join is prompt (see StopShmServerRecvThread).
-    shm_out_server_.SignalConsumerIfParked();
+    // Wake it if parked, and end a wait for the rest of an answer, so the
+    // join is prompt (see StopShmServerRecvThread).
+    shm_out_server_.StopConsumer();
     if (shm_recv_thread_.joinable()) {
       shm_recv_thread_.join();
     }
@@ -1341,6 +1342,7 @@ bool IpcManager::ServerInitShm() {
       // would have no consumer and its clients would hang.
       u32 nworkers = CLIO_CONFIG_MANAGER->GetNumThreads();
       u32 shards = CLIO_CONFIG_MANAGER->GetShmInShards();
+      shm_in_shards_auto_ = (shards == 0);
       if (shards == 0 || shards > nworkers) shards = nworkers;
       if (shards < 1) shards = 1;
       shm_in_shards_ = shards;
@@ -1369,6 +1371,51 @@ bool IpcManager::ServerInitShm() {
   } catch (const std::exception &e) {
     return false;
   }
+}
+
+namespace {
+/** Per-thread inbound ring choice (#1489): the ring and the request last sent
+ *  on it, whose completion frees the thread to pick again. */
+struct ShmShardChoice {
+  u32 shard = 0;
+  size_t last_key = 0;
+  bool have_last = false;
+};
+thread_local ShmShardChoice tl_shm_shard;
+}  // namespace
+
+u32 IpcManager::PickShmShardLocked(size_t net_key) {
+  const u32 shards = shm_in_shards_ >= 1 ? shm_in_shards_ : 1;
+  ShmShardChoice &c = tl_shm_shard;
+  const bool busy = c.have_last && c.shard < shards &&
+                    pending_zmq_futures_.count(c.last_key) != 0;
+  if (!busy) {
+    // Least-loaded ring. The map holds this process's in-flight requests
+    // (tens at most), so a scan per send is cheap next to the send itself.
+    u32 load[64] = {};
+    const u32 n = shards < 64 ? shards : 64;
+    for (const auto &kv : pending_zmq_futures_) {
+      if (kv.second.shard < n) ++load[kv.second.shard];
+    }
+    u32 best = 0;
+    for (u32 k = 1; k < n; ++k) {
+      if (load[k] < load[best]) best = k;
+    }
+    c.shard = best;
+  }
+  c.last_key = net_key;
+  c.have_last = true;
+  return c.shard;
+}
+
+void IpcManager::LimitShmInShards(u32 max_shards) {
+  if (!shm_in_shards_auto_ || max_shards < 1 ||
+      max_shards >= shm_in_shards_) {
+    return;
+  }
+  HLOG(kInfo, "SHM ingest: clients use {} of {} inbound ring(s), one per "
+       "task worker", max_shards, shm_in_shards_);
+  shm_in_shards_ = max_shards;
 }
 
 bool IpcManager::ClientInitShm() {
@@ -1718,7 +1765,6 @@ retry_attempt:
   }
 
   if (task->response_ == 0) {
-    client_generation_ = task->server_generation_;
     worker_queues_off_ = task->worker_queues_off_;
     worker_tids_.assign(task->worker_tids_,
                         task->worker_tids_ + task->num_worker_tids_);
@@ -1731,8 +1777,12 @@ retry_attempt:
     // process that created the pool.
     metadata_dir_off_ = task->metadata_dir_off_;
     if (task->server_pid_ > 0) {
+      runtime_seen_ticks_ = ctp::SystemInfo::GetBootTicks();
       runtime_pid_ = static_cast<int>(task->server_pid_);
     }
+    // After the pid: HeartbeatThread relies on it.
+    client_generation_.store(task->server_generation_,
+                             std::memory_order_release);
     // issue #807: learn how many inbound SHM rings to shard requests across.
     if (task->shm_in_shards_ >= 1) {
       shm_in_shards_ = task->shm_in_shards_;
@@ -1740,7 +1790,7 @@ retry_attempt:
     HLOG(kInfo,
          "Successfully connected to runtime (generation={}, server_pid={}, "
          "shm_in_shards={})",
-         client_generation_, runtime_pid_, shm_in_shards_);
+         client_generation_.load(), runtime_pid_, shm_in_shards_);
 
     // Client-side GPU queue init was for the cpu2gpu / gpu2gpu queues
     // of the GPU runtime. With the runtime gone, kernels submit
@@ -2022,20 +2072,143 @@ void IpcManager::SetDead(u64 node_id) {
     client_pool_.Erase(key + "#resp");
   }
 
-  HLOG(kWarning, "IpcManager: Node {} ({}) marked as DEAD", node_id, ip);
+  HLOG(kWarning, "IpcManager: Node {} ({}) marked as DEAD (last heard {} ms "
+       "ago)", node_id, ip, NsSinceHeardFrom(node_id) == ~0ull
+                                ? -1.0
+                                : NsSinceHeardFrom(node_id) / 1e6);
+}
+
+namespace {
+/** @return wall-clock ns since the Unix epoch */
+u64 WallNowNs() {
+  return static_cast<u64>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+}
+}  // namespace
+
+u64 IpcManager::LivenessAgeNs() const {
+  const u64 change = LastLivenessChangeNs();
+  if (change == 0) return ~0ull;
+  const u64 now = WallNowNs();
+  return now > change ? now - change : 0;
 }
 
 bool IpcManager::NotePeerIncarnation(u64 node_id, u64 incarnation) {
   if (incarnation == 0 || node_id == GetNodeId()) return false;
+  const u64 now = WallNowNs();
+  u64 ended = 0;
+  {
+    std::lock_guard<std::mutex> g(peer_inc_mu_);
+    PeerProcess &cur = peer_inc_[node_id];
+    if (cur.incarnation != 0 && cur.incarnation != incarnation) {
+      ended = cur.incarnation;
+      // Before the new incarnation is stored: another receive thread that
+      // finds it already noted must find the loss recorded too.
+      ended_heard_ns_.store(
+          std::max(ended_heard_ns_.load(std::memory_order_relaxed),
+                   cur.heard_ns),
+          std::memory_order_release);
+    }
+    cur.incarnation = incarnation;
+    cur.heard_ns = now;
+  }
+  if (ended != 0) {
+    NoteIncarnationEnded(node_id, ended);
+    return true;
+  }
+  // The peer's own process stamped this: it may settle a rejoin (#1440).
+  if (held_count_.load(std::memory_order_acquire) != 0) {
+    SettleRejoined(node_id, incarnation);
+  }
+  return false;
+}
+
+u64 IpcManager::PeerIncarnation(u64 node_id) {
   std::lock_guard<std::mutex> g(peer_inc_mu_);
   auto it = peer_inc_.find(node_id);
-  if (it == peer_inc_.end()) {
-    peer_inc_[node_id] = incarnation;
-    return false;
+  return it == peer_inc_.end() ? 0 : it->second.incarnation;
+}
+
+u64 IpcManager::WallLastHeardNs(u64 node_id) const {
+  const u64 now = WallNowNs();
+  const u64 since = NsSinceHeardFrom(node_id);
+  return (since == ~0ull || since > now) ? now : now - since;
+}
+
+void IpcManager::PublishLivenessLocked() {
+  u64 latest = lost_heard_ns_;
+  for (const auto &kv : held_dead_) {
+    latest = std::max(latest, kv.second.heard_ns);
   }
-  if (it->second == incarnation) return false;
-  it->second = incarnation;
-  return true;
+  last_liveness_change_ns_.store(latest, std::memory_order_release);
+}
+
+void IpcManager::NoteLivenessChange(u64 node_id) {
+  HeldDeath d;
+  d.heard_ns = WallLastHeardNs(node_id);
+  d.incarnation = PeerIncarnation(node_id);
+  std::lock_guard<std::mutex> g(liveness_mu_);
+  auto ins = held_dead_.emplace(node_id, d);
+  if (!ins.second) {
+    // A second verdict before the first settled: keep the later time and
+    // the first verdict's incarnation, and wait for a new rejoin.
+    HeldDeath &cur = ins.first->second;
+    cur.heard_ns = std::max(cur.heard_ns, d.heard_ns);
+    cur.rejoined = false;
+  }
+  held_count_.store(held_dead_.size(), std::memory_order_release);
+  PublishLivenessLocked();
+}
+
+void IpcManager::CountHeldAsLossLocked(
+    std::unordered_map<u64, HeldDeath>::iterator it) {
+  lost_heard_ns_ = std::max(lost_heard_ns_, it->second.heard_ns);
+  held_dead_.erase(it);
+  held_count_.store(held_dead_.size(), std::memory_order_release);
+  PublishLivenessLocked();
+}
+
+void IpcManager::NoteIncarnationEnded(u64 node_id, u64 incarnation) {
+  std::lock_guard<std::mutex> g(liveness_mu_);
+  auto it = held_dead_.find(node_id);
+  if (it == held_dead_.end()) return;
+  if (it->second.incarnation != incarnation && it->second.incarnation != 0) {
+    return;  // the verdict is about the new process; its rejoin decides it
+  }
+  // The verdict was about the process that ended: it did die, and what it
+  // held is gone. Keep it, at the time it was last heard from.
+  CountHeldAsLossLocked(it);
+}
+
+void IpcManager::ResolveHeldDeath(u64 node_id) {
+  std::lock_guard<std::mutex> g(liveness_mu_);
+  auto it = held_dead_.find(node_id);
+  if (it != held_dead_.end()) it->second.rejoined = true;
+}
+
+void IpcManager::SettleRejoined(u64 node_id, u64 incarnation) {
+  std::lock_guard<std::mutex> g(liveness_mu_);
+  auto it = held_dead_.find(node_id);
+  if (it == held_dead_.end()) return;
+  if (it->second.incarnation != 0 && it->second.incarnation != incarnation) {
+    // Another process: it died. (NotePeerIncarnation also gets here first
+    // through NoteIncarnationEnded when the change is seen as one.)
+    CountHeldAsLossLocked(it);
+    return;
+  }
+  if (!it->second.rejoined) return;  // still held dead: nothing to settle
+  if (it->second.incarnation == 0) {
+    CountHeldAsLossLocked(it);  // never knew which process: assume it died
+    return;
+  }
+  HLOG(kWarning, "IpcManager: node {} rejoined and its own process "
+       "(incarnation {}) answered: it never died, so its death verdict is "
+       "withdrawn for fsync", node_id, incarnation);
+  held_dead_.erase(it);
+  held_count_.store(held_dead_.size(), std::memory_order_release);
+  PublishLivenessLocked();
 }
 
 void IpcManager::NoteHeardFrom(u64 node_id) {
@@ -2172,6 +2345,22 @@ void IpcManager::ControlChannelLoop() {
   zmq_ctx_term(ctx);
 }
 
+void IpcManager::NoteSendFailure(u64 node_id) {
+  if (node_id >= kHeardSlots) return;
+  const u64 now = static_cast<u64>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  last_send_fail_ns_[node_id].store(now, std::memory_order_relaxed);
+}
+
+u64 IpcManager::NsSinceSendFailure(u64 node_id) const {
+  if (node_id >= kHeardSlots) return ~0ull;
+  const u64 last = last_send_fail_ns_[node_id].load(std::memory_order_relaxed);
+  if (last == 0) return ~0ull;
+  const u64 now = static_cast<u64>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  return now > last ? now - last : 0;
+}
+
 u64 IpcManager::NsSinceHeardFrom(u64 node_id) const {
   if (node_id >= kHeardSlots) return ~0ull;
   const u64 last = last_heard_ns_[node_id].load(std::memory_order_relaxed);
@@ -2196,7 +2385,10 @@ void IpcManager::SetAlive(u64 node_id) {
     if (it->second.state == NodeState::kAlive) return;  // Already alive
     // A dead node's rejoin adds no risk to unsynced data: whatever it held
     // was lost when it died (recorded then, in SetDead), and writes made
-    // while it was down went to live successors.
+    // while it was down went to live successors. A node that never died
+    // lost nothing: its verdict is withdrawn once its own process proves
+    // it is the same one (SettleRejoined), never on the rejoin alone.
+    ResolveHeldDeath(node_id);
 
     SetNodeStateLocked(node_id, NodeState::kAlive);
 
@@ -2946,7 +3138,15 @@ void IpcManager::FreeBuffer(FullPtr<char> buffer_ptr) {
     allocator_map_lock_.ReadUnlock();
   }
   if (resolved_alloc != nullptr) {
-    resolved_alloc->Free(buffer_ptr);
+    // A process that died holding its segment's allocator lock would hold
+    // this thread forever: the free is abandoned instead (the reaper
+    // unmaps the dead process's segments whole).
+    if (!resolved_alloc->FreeOffsetUnlessHolderDead(
+            ctp::ipc::OffsetPtr<>(buffer_ptr.shm_.off_.load()))) {
+      HLOG(kDebug, "FreeBuffer: allocator {}.{} held by a dead process; "
+           "free abandoned", buffer_ptr.shm_.alloc_id_.major_,
+           buffer_ptr.shm_.alloc_id_.minor_);
+    }
     return;
   }
 
@@ -3620,41 +3820,6 @@ ClientShmInfo IpcManager::GetClientShmInfo(u32 index) const {
 }
 
 namespace {
-/**
- * Is the client process that owns a segment gone for reaping purposes?
- * kill(pid, 0) alone is not enough: a zombie (exited, parent has not
- * waited) still answers, yet it has released every fd, so its memfd
- * segments are kept alive only by our mapping and are reclaimable. On
- * Linux the state letter in /proc/<pid>/stat tells the two apart.
- * @param pid the owning process id
- * @return true when the process is dead or a zombie
- */
-bool ClientProcessGone(int pid) {
-  if (!ctp::SystemInfo::IsProcessAlive(pid)) return true;
-#if defined(__linux__)
-  std::ifstream st("/proc/" + std::to_string(pid) + "/stat");
-  std::string line;
-  // The stream state and the line are both written by uninstrumented
-  // libstdc++.so, so MSan must be told they are initialized before we test
-  // them.
-  CTP_MSAN_UNPOISON_OBJ(st);
-  if (st) {
-    std::getline(st, line);
-    CTP_MSAN_UNPOISON_OBJ(st);
-    CTP_MSAN_UNPOISON_STRING(line);
-  }
-  if (st) {
-    // "<pid> (<comm>) <state> ..." -- comm may contain spaces/parens, so
-    // take the state from after the LAST ')'.
-    auto rp = line.rfind(')');
-    if (rp != std::string::npos && rp + 2 < line.size()) {
-      return line[rp + 2] == 'Z';
-    }
-  }
-#endif
-  return false;
-}
-
 /** Steady-clock nanoseconds (the reaper's grace bookkeeping). */
 u64 SteadyNowNs() {
   return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3759,7 +3924,7 @@ size_t IpcManager::WreapDeadIpcs() {
 
     // Reap only a client that is gone (dead or a zombie) and none of whose
     // tasks can still be reading its segments (#1192).
-    if (ClientProcessGone(owner_pid) &&
+    if (ctp::SystemInfo::IsProcessGone(owner_pid) &&
         ClientReapable(static_cast<u32>(owner_pid), grace_ns)) {
       // Process is dead - mark for removal
       HLOG(kInfo,
@@ -4180,9 +4345,59 @@ bool IpcManager::IsServerAlive() const {
   if (!zmq_transport_) return false;
   ctp::lbm::LbmContext ctx;
   if (ipc_mode_ == IpcMode::kShm) {
+    // A new runtime may answer on the port already; this client's shared
+    // memory is the old one's until it reconnects (#1583).
+    if (runtime_pid_ > 0 && ctp::SystemInfo::IsProcessGone(
+                                runtime_pid_, runtime_seen_ticks_)) {
+      return false;
+    }
     ctx.server_pid_ = static_cast<int>(runtime_pid_);
   }
   return zmq_transport_->IsServerAlive(ctx);
+}
+
+bool IpcManager::ReattachShm() {
+  shm_rebuilding_.store(true, std::memory_order_release);
+#if CTP_IS_HOST
+  // Nobody may read the response ring while ClientInitShm replaces it: the
+  // receive thread is joined, inline drainers are kept out by the lock.
+  if (shm_recv_running_.exchange(false)) {
+    // Don't wait for the rest of an answer from the runtime being replaced.
+    // If that runtime is dead, the ring drops its half answer anyway (#1574).
+    // The stop is for an old runtime that still exists: one that closed its
+    // port and is still exiting, or is hung, while a new one answers. Its
+    // half answer would never finish, and the join below would wait forever.
+    shm_out_server_.StopConsumer();
+    if (shm_recv_thread_.joinable()) shm_recv_thread_.join();
+  }
+  std::unique_lock<std::mutex> drain(shm_out_drain_mutex_);
+#endif
+  // Detach old shared memory (don't destroy -- server owns it)
+  main_allocator_ = nullptr;
+  worker_queues_ = ctp::ipc::FullPtr<TaskQueue>();
+  main_backend_ = ctp::ipc::PosixShmMmap();
+  // issue #783: the metadata mapping points into the OLD server's segment;
+  // drop it so ClientInitShm re-attaches the restarted server's one instead
+  // of leaving a dangling pointer into an unmapped region.
+  metadata_allocator_ = nullptr;
+  metadata_backend_ = ctp::ipc::PosixShmMmap();
+
+  const bool ok = ClientInitShm() && ClientInitQueues();
+  if (ok) {
+    shm_send_transport_ = ctp::lbm::TransportFactory::Get(
+        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kClient);
+    shm_recv_transport_ = ctp::lbm::TransportFactory::Get(
+        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kServer);
+  }
+#if CTP_IS_HOST
+  drain.unlock();
+  if (shm_out_server_ok_) {  // also after a failure: the next try stops it
+    shm_recv_running_.store(true);
+    shm_recv_thread_ = std::thread([this]() { RecvShmClientThread(); });
+  }
+#endif
+  shm_rebuilding_.store(false, std::memory_order_release);
+  return ok;
 }
 
 bool IpcManager::ReconnectToOriginalHost() {
@@ -4197,25 +4412,7 @@ bool IpcManager::ReconnectToOriginalHost() {
     // a client whose runtime died hung instead of failing (#722).
     if (!WaitForLocalServer()) return false;
 
-    // Detach old shared memory (don't destroy — server owns it)
-    main_allocator_ = nullptr;
-    worker_queues_ = ctp::ipc::FullPtr<TaskQueue>();
-    main_backend_ = ctp::ipc::PosixShmMmap();
-    // issue #783: the metadata mapping points into the OLD server's segment;
-    // drop it so ClientInitShm re-attaches the restarted server's one instead
-    // of leaving a dangling pointer into an unmapped region.
-    metadata_allocator_ = nullptr;
-    metadata_backend_ = ctp::ipc::PosixShmMmap();
-
-    // Re-attach to new shared memory
-    if (!ClientInitShm()) return false;
-    if (!ClientInitQueues()) return false;
-
-    // Re-create SHM lightbeam transports
-    shm_send_transport_ = ctp::lbm::TransportFactory::Get(
-        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kClient);
-    shm_recv_transport_ = ctp::lbm::TransportFactory::Get(
-        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kServer);
+    if (!ReattachShm()) return false;
 
     // Re-register per-process shared memory segments with new server
     for (auto *alloc : alloc_vector_) {
@@ -4235,7 +4432,7 @@ bool IpcManager::ReconnectToOriginalHost() {
     }
     server_alive_.store(true, std::memory_order_release);
     HLOG(kInfo, "ReconnectToOriginalHost: Reconnected, new generation={}",
-         client_generation_);
+         client_generation_.load());
     return true;
   }
 
@@ -4293,7 +4490,7 @@ bool IpcManager::ReconnectToOriginalHost() {
 
   server_alive_.store(true, std::memory_order_release);
   HLOG(kInfo, "ReconnectToOriginalHost: Reconnected, new generation={}",
-       client_generation_);
+       client_generation_.load());
   return true;
 }
 
@@ -4358,12 +4555,36 @@ bool IpcManager::ReconnectToNewHost(const std::string &new_addr) {
 
   server_alive_.store(true, std::memory_order_release);
   HLOG(kInfo, "ReconnectToNewHost: Connected to {} (generation={})",
-       new_addr, client_generation_);
+       new_addr, client_generation_.load());
   return true;
 }
 
 bool IpcManager::WaitForServerAndReconnect(
-    std::chrono::steady_clock::time_point start, float max_sec) {
+    std::chrono::steady_clock::time_point start, float max_sec,
+    u64 sent_generation) {
+  const u64 reconnects = reconnects_.load(std::memory_order_acquire);
+  std::unique_lock<std::timed_mutex> lk(reconnect_mutex_, std::defer_lock);
+  if (max_sec > 0) {
+    const auto limit = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::duration<float>(max_sec));
+    if (!lk.try_lock_until(start + limit)) return false;
+  } else {
+    lk.lock();
+  }
+  // Another thread may have reconnected while this one waited, or before it
+  // came here. An alive flag alone proves nothing: the heartbeat raises it.
+  if (server_alive_.load(std::memory_order_acquire) &&
+      (GetConnectedGeneration() != sent_generation ||
+       reconnects_.load(std::memory_order_acquire) != reconnects)) {
+    return true;
+  }
+  if (!ReconnectLocked(start, max_sec)) return false;
+  reconnects_.fetch_add(1, std::memory_order_acq_rel);
+  return true;
+}
+
+bool IpcManager::ReconnectLocked(std::chrono::steady_clock::time_point start,
+                                 float max_sec) {
   // Guard against recursive re-entry (WaitForLocalServer → Recv → here)
   reconnecting_.store(true, std::memory_order_release);
 
@@ -5104,8 +5325,12 @@ void IpcManager::StopShmServerSendThread() {
 
 void IpcManager::HeartbeatThread() {
   while (heartbeat_running_.load()) {
-    bool alive = IsServerAlive();
-    server_alive_.store(alive, std::memory_order_release);
+    const u64 generation = GetConnectedGeneration();
+    const bool alive = IsServerAlive();
+    // The answer is about the runtime of before; a reconnect overtook it.
+    if (generation == GetConnectedGeneration()) {
+      server_alive_.store(alive, std::memory_order_release);
+    }
     // ClientFinalize clears heartbeat_running_ and notifies, so the join that
     // follows returns at once instead of waiting out the probe interval.
     std::unique_lock<std::mutex> lk(g_heartbeat_mtx);
@@ -5329,6 +5554,20 @@ RouteResult IpcManager::RouteTask(Future<Task> &future, bool force_enqueue) {
       return RouteResult::Dne;
     }
     FollowUnplugRedirect(task_ptr.get(), redirect_pm);
+  }
+
+  // Federated task (issue #270): it runs on another runtime's name node, not
+  // in this cluster, so none of the pool resolution below applies. Hand it to
+  // the network path as a single replica; IpcManagerRun2Run::SendIn sees the
+  // federation id and sends it to the registered address. A task received
+  // from a federation arrives with the id cleared, so this never loops.
+  // An unknown federation id is failed there too (kFederationUnknownRc), through
+  // the same completion path as any network task, so every kind of client
+  // gets its answer.
+  if (task_ptr->pool_query_.IsFederated() && !task_ptr->IsRouted()) {
+    std::vector<PoolQuery> fed_queries{task_ptr->pool_query_};
+    fed_queries[0].SetReturnNode(GetNodeId());
+    return RouteGlobal(future, fed_queries);
   }
 
   // Collective (ManyToOne / AllToOne) routing is handled before the normal

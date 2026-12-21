@@ -73,6 +73,51 @@ TEST_CASE("IpcInternals - SWIM node state tracking", "[ipc][swim]") {
   REQUIRE(true);
 }
 
+TEST_CASE("IpcInternals - a fast restart counts as a loss", "[ipc][swim]") {
+  EnsureInitialized();
+  auto *ipc = CLIO_IPC;
+  REQUIRE(ipc != nullptr);
+  const u64 peer = 535353;
+  const u64 before = ipc->LastLivenessChangeNs();
+
+  SECTION("The first process heard, and more from it, are no loss");
+  REQUIRE_FALSE(ipc->NotePeerIncarnation(peer, 1));
+  REQUIRE_FALSE(ipc->NotePeerIncarnation(peer, 1));
+  REQUIRE(ipc->LastLivenessChangeNs() == before);
+
+  SECTION("Another process, with no death declared, dates the loss to the "
+          "old one's last message");
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  REQUIRE(ipc->NotePeerIncarnation(peer, 2));
+  REQUIRE(ipc->LastLivenessChangeNs() > before);
+  REQUIRE(ipc->LivenessAgeNs() >= 250ull * 1000 * 1000);
+
+  SECTION("Whoever sees the new incarnation noted sees the loss");
+  // Receive threads note one peer's messages concurrently (#1561): the one
+  // told "already known" may be completing an fsync's sync.
+  bool ok = true;
+  for (u64 inc = 3; inc < 2003; ++inc) {
+    (void)ipc->NotePeerIncarnation(peer, inc - 1);
+    const u64 heard = ipc->LastLivenessChangeNs();
+    std::this_thread::sleep_for(std::chrono::microseconds(20));
+    (void)ipc->NotePeerIncarnation(peer, inc - 1);
+    std::atomic<int> ready{0};
+    std::atomic<bool> bad{false};
+    auto note = [&]() {
+      ready.fetch_add(1);
+      while (ready.load() < 2) {
+      }
+      (void)ipc->NotePeerIncarnation(peer, inc);
+      if (ipc->LastLivenessChangeNs() <= heard) bad.store(true);
+    };
+    std::thread other(note);
+    note();
+    other.join();
+    ok = ok && !bad.load();
+  }
+  REQUIRE(ok);
+}
+
 TEST_CASE("IpcInternals - AllocateBuffer size ladder", "[ipc][alloc]") {
   EnsureInitialized();
   auto *ipc = CLIO_IPC;
@@ -556,6 +601,53 @@ TEST_CASE("IpcInternals - MigrateContainers refuses a container hosted "
   REQUIRE(task->error_message_.str().find("not hosted") != std::string::npos);
   // The local container was left alone.
   REQUIRE(pool_manager->HasContainer(clio::run::kAdminPoolId, local_id));
+}
+
+// Two compose entries with one pool_id put two containers behind one id; the
+// config is refused rather than composed. The shipped default must pass.
+TEST_CASE("ConfigManager - compose pool ids must be unique",
+          "[config][compose]") {
+  namespace fs = std::filesystem;
+  fs::path dup = fs::temp_directory_path() / "clio_test_dup_pool_id.yaml";
+  {
+    std::ofstream f(dup);
+    f << "compose:\n"
+         "  - mod_name: clio_bdev\n"
+         "    pool_name: first\n"
+         "    pool_query: local\n"
+         "    pool_id: \"601.0\"\n"
+         "  - mod_name: clio_bdev\n"
+         "    pool_name: second\n"
+         "    pool_query: local\n"
+         "    pool_id: \"601.0\"\n";
+  }
+  clio::run::ConfigManager bad;
+  REQUIRE_FALSE(bad.LoadYaml(dup.string()));
+  REQUIRE(bad.GetComposeConfig().pools_.empty());
+
+  fs::path ok = fs::temp_directory_path() / "clio_test_unique_pool_id.yaml";
+  {
+    std::ofstream f(ok);
+    f << "compose:\n"
+         "  - mod_name: clio_bdev\n"
+         "    pool_name: first\n"
+         "    pool_query: local\n"
+         "    pool_id: \"601.0\"\n"
+         "  - mod_name: clio_bdev\n"
+         "    pool_name: second\n"
+         "    pool_query: local\n"
+         "    pool_id: \"602.0\"\n";
+  }
+  clio::run::ConfigManager good;
+  REQUIRE(good.LoadYaml(ok.string()));
+  REQUIRE(good.GetComposeConfig().pools_.size() == 2);
+  fs::remove(dup);
+  fs::remove(ok);
+
+  SECTION("the shipped default config");
+  clio::run::ConfigManager shipped;
+  REQUIRE(shipped.LoadYaml(CLIO_DEFAULT_CONFIG_PATH));
+  REQUIRE_FALSE(shipped.GetComposeConfig().pools_.empty());
 }
 
 SIMPLE_TEST_MAIN()

@@ -69,6 +69,7 @@ extern "C" void clio_cte_locate_register(
 #include <chrono>
 #include <atomic>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -77,6 +78,7 @@ extern "C" void clio_cte_locate_register(
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <thread>
 #include <limits>
 #include <memory>
 #include <regex>
@@ -146,6 +148,19 @@ constexpr bool CteAllocIsCapacityFailure(clio::run::u32 rc) {
 // placement engine's target choice, which is not exposed here.
 constexpr float kCteEvictAnyTier = 0.0f;
 
+// How long a make-room evict that freed nothing keeps later failed puts from
+// scanning again, absent any new droppable blob: blobs skipped as
+// write-locked by that scan may have become free since.
+constexpr clio::run::u64 kMakeRoomRecheckNs = 5ull * 1000 * 1000 * 1000;
+
+/** @return steady-clock nanoseconds (for intervals, not wall time). */
+clio::run::u64 SteadyNowNs() {
+  return static_cast<clio::run::u64>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
 // Resends of a forwarded put whose owner died mid-flight, and the wait
 // between them (us) while the cluster marks the node dead.
 constexpr int kForwardRetries = 10;
@@ -157,6 +172,8 @@ constexpr double kSlowSnapshotMs = 1000.0;
 // Unlogged metadata changes (blob scores) wait at most this long for a full
 // snapshot (milliseconds).
 constexpr clio::run::u64 kSnapshotMaxAgeMs = 60000;
+/** Poll period (us) of a task waiting for RunOffWorker's helper thread. */
+constexpr double kOffWorkerPollUs = 1000.0;
 
 /**
  * Milliseconds on the steady clock (for snapshot pacing).
@@ -182,6 +199,77 @@ inline bool TracePutEnv() {
   static const bool v = [] {
     const char *e = std::getenv("CLIO_CTE_TRACE_PUT");
     return e != nullptr && e[0] != '\0' && e[0] != '0';
+  }();
+  return v;
+}
+
+/**
+ * CLIO_CTE_WAL_FULL_LAYOUT=1: log every put's whole block layout
+ * (kExtendBlob), as before #1488, instead of only the blocks it changed.
+ * For A/B measurement of the WAL volume.
+ * @return true when the full-layout records are forced
+ */
+inline bool TailWalDisabled() {
+  static const bool v = [] {
+    const char *e = std::getenv("CLIO_CTE_WAL_FULL_LAYOUT");
+    return e != nullptr && e[0] == '1';
+  }();
+  return v;
+}
+
+/**
+ * Test hook (#1513): whether to SIGKILL this runtime once a delete or shrink
+ * of `blob_name` has returned its blocks to the bdev -- the point at which
+ * the WAL record dropping them must already be written. Armed while the file
+ * named by CLIO_TEST_KILL_AFTER_FREE_FILE exists; its first line, if not
+ * empty, is an ECMAScript regex the blob's name must match. Unset: one
+ * cached getenv. Callers also require a durable block among those freed
+ * (a volatile one is dropped on restart, so its free is no crash point).
+ * @param blob_name the blob whose blocks are about to be freed
+ * @return true if KillAfterFree must run after the free
+ */
+static bool KillAfterFreeArmed(const std::string &blob_name) {
+  static const char *path = [] {
+    const char *e = std::getenv("CLIO_TEST_KILL_AFTER_FREE_FILE");
+    return (e != nullptr && *e != '\0') ? e : nullptr;
+  }();
+  if (path == nullptr) return false;
+  std::ifstream in(path);
+  if (!in.is_open()) return false;
+  std::string pattern;
+  std::getline(in, pattern);
+  return pattern.empty() || std::regex_search(blob_name, std::regex(pattern));
+}
+
+/**
+ * Test hook (#1513): SIGKILL this runtime (see KillAfterFreeArmed).
+ * @param blob_name the blob whose blocks were just freed, for the log
+ */
+[[noreturn]] static void KillAfterFree(const std::string &blob_name) {
+  HLOG(kError, "CLIO_TEST_KILL_AFTER_FREE_FILE: killing the runtime after "
+       "freeing blob '{}'", blob_name);
+#if defined(SIGKILL)
+  std::raise(SIGKILL);
+  std::abort();
+#else
+  std::_Exit(137);  // no SIGKILL (Windows)
+#endif
+}
+
+/**
+ * Test hook (#1446): microseconds a PutBlob waits, worker yielded, between
+ * resolving its blob and taking the blob's write token, so a test can delete
+ * the blob inside that window. CLIO_TEST_PUT_RESOLVE_DELAY_US; default 0.
+ * @return the delay in microseconds (0 = none)
+ */
+inline double PutResolveDelayUs() {
+  static const double v = [] {
+    if (const char *e = std::getenv("CLIO_TEST_PUT_RESOLVE_DELAY_US")) {
+      char *end = nullptr;
+      const double d = std::strtod(e, &end);
+      if (end != e && d > 0.0) return d;
+    }
+    return 0.0;
   }();
   return v;
 }
@@ -622,14 +710,8 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // Get IPC manager for later use
   auto *ipc_manager = CLIO_IPC;
 
-  // Initialize telemetry ring buffer using unique_ptr with CTP_MALLOC
-  telemetry_log_ = std::make_unique<
-      ctp::ipc::circular_mpsc_ring_buffer<CteTelemetry, ctp::ipc::MallocAllocator>>(
-      CTP_MALLOC, kTelemetryRingSize);
-
   // Initialize atomic counters
   next_tag_id_minor_ = 1;
-  telemetry_counter_ = 0;
 
   // Initialize WAL vectors (will be opened later if metadata_log_path is set)
   blob_txn_logs_.clear();
@@ -830,14 +912,20 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     // A corrupt record that slips past the bounds checks must not take the
     // daemon down silently before it binds its port (#725): report it and
     // start with whatever was restored.
+    // The snapshot and the WAL are restored separately: a snapshot that
+    // fails part-way must not keep any WAL record from replaying (#1616).
     try {
       RestoreMetadataFromLog();
-      ReplayTransactionLogs();
     } catch (const std::exception &e) {
       HLOG(kError,
-           "CTE restart: metadata restore under {} failed ({}); continuing "
-           "with the state restored so far. Move the metadata log aside to "
-           "start clean.",
+           "CTE restart: metadata snapshot under {} failed ({}); replaying "
+           "the WAL onto the state restored so far",
+           config_.performance_.metadata_log_path_, e.what());
+    }
+    try {
+      ReplayTransactionLogs();
+    } catch (const std::exception &e) {
+      HLOG(kError, "CTE restart: WAL replay under {} failed ({})",
            config_.performance_.metadata_log_path_, e.what());
     }
     BindRestoredNames();
@@ -913,28 +1001,8 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // The core moves no data between durability classes (a core is uniform),
   // so there is no periodic data flush and no stop-time flush here: both
   // belong to the write-back cache module above the cores. The stop hook
-  // only quiesces the organizer's tier moves.
+  // only quiesces the tier moves of the data reorganizer module above.
   RegisterStopHook();
-
-  // Build the internal data organizer and spawn its periodic
-  // DynamicReorganize drivers (issue #738). One periodic task per configured
-  // replica; each replica organizes a disjoint hash partition of the blob
-  // space so the work parallelizes instead of duplicating.
-  organizer_ = DataOrganizerFactory::Get(config_.organizer_.name_);
-  if (organizer_ && config_.organizer_.period_ms_ > 0) {
-    clio::run::u32 num_organizer_tasks =
-        std::max(1u, config_.organizer_.organizer_tasks_);
-    HLOG(kInfo,
-         "Starting {} periodic DynamicReorganize task(s), organizer={}, "
-         "period {} ms",
-         num_organizer_tasks, organizer_->GetName(),
-         config_.organizer_.period_ms_);
-    for (clio::run::u32 replica_id = 0; replica_id < num_organizer_tasks;
-         ++replica_id) {
-      client_.AsyncDynamicReorganize(clio::run::PoolQuery::Local(), replica_id,
-                                     config_.organizer_.period_ms_ * 1000.0);
-    }
-  }
 
   // Re-serialize the params back into chimod_params_ (a
   // clio::run::priv::string) so the client's GetParams() sees the OUT
@@ -1159,31 +1227,31 @@ void Runtime::RegisterStopHook() {
 }
 
 void Runtime::SyncAndCloseLogs() {
+  if (!SyncLogs()) {
+    HLOG(kError, "SyncAndCloseLogs: a WAL shard is not durable; changes "
+         "since its last good sync may be lost");
+  }
   for (auto &log : blob_txn_logs_) {
-    if (log) {
-      log->Sync();
-      log->Close();
-    }
+    if (log) log->Close();
   }
   blob_txn_logs_.clear();
   for (auto &log : tag_txn_logs_) {
-    if (log) {
-      log->Sync();
-      log->Close();
-    }
+    if (log) log->Close();
   }
   tag_txn_logs_.clear();
 }
 
-void Runtime::SyncLogs() {
+bool Runtime::SyncLogs() {
   // Only Sync(): the shard vectors and their files stay as they are, so a
   // record appended concurrently still reaches the file.
+  bool ok = true;
   for (auto &log : blob_txn_logs_) {
-    if (log) log->Sync();
+    if (log && !log->Sync()) ok = false;
   }
   for (auto &log : tag_txn_logs_) {
-    if (log) log->Sync();
+    if (log && !log->Sync()) ok = false;
   }
+  return ok;
 }
 
 Runtime::~Runtime() {
@@ -1415,8 +1483,8 @@ clio::run::PoolQuery Runtime::ScheduleTask(const clio::run::shared_ptr<clio::run
     // A caller that wants the cluster-wide answer passes Broadcast explicitly.
     case Method::kGetContainedBlobs:
     case Method::kBlobQuery:
+    case Method::kListBlobStats:
     case Method::kEvict:
-    case Method::kReorganizeHint:
       return clio::run::PoolQuery::Local();
 
     default:
@@ -2053,8 +2121,6 @@ clio::run::TaskResume Runtime::GetOrCreateTag(
           tag_info_ptr->fault_params_ = task->fault_params_;
         }
         task->tag_size_ = tag_info_ptr->total_size_;
-        LogTelemetry(CteOp::kGetOrCreateTag, 0, 0, tag_id,
-                     tag_info_ptr->last_modified_, now);
       }
     }
     // COPY-ON-WRITE registration (lazy checkpoint). Only the name owner gets
@@ -2109,6 +2175,7 @@ clio::run::TaskResume Runtime::GetTargetInfo(clio::run::shared_ptr<GetTargetInfo
     task->bytes_written_ = target_ptr->bytes_written_;
     task->ops_read_ = target_ptr->ops_read_;
     task->ops_written_ = target_ptr->ops_written_;
+    task->capacity_ = target_ptr->max_capacity_;
 
     task->return_code_ = 0;  // Success
 
@@ -2290,104 +2357,121 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
       CLIO_CO_RETURN;
     }
 
-    // Check if blob exists and resolve score
-    std::shared_ptr<BlobInfo> blob_info_ptr = CheckBlobExists(blob_name, tag_id);
-    bool blob_found = (blob_info_ptr != nullptr);
-    if (blob_found && (task->context_.op_flags_ & Context::kKeepScore)) {
-      blob_score = blob_info_ptr->score_;  // a rewrite in place: the blob stays where its score put it
-    }
-    if (blob_score < 0.0f) {
-      blob_score = blob_found ? blob_info_ptr->score_ : 1.0f;
-    }
-    if (blob_score > 1.0f) {
-      task->return_code_ = 5;
-      CLIO_CO_RETURN;
-    }
-
-    // Create blob metadata if new. CheckBlobExists..CreateNewBlob run with no
-    // intervening co_await, so two concurrent puts to a not-yet-existing blob
-    // cannot double-create it: whichever runs its synchronous prefix second
-    // sees the winner's freshly-inserted blob on its own CheckBlobExists.
+    // Resolve the blob and take its write token. The token is waited for
+    // with the worker yielded, so a DelBlob can remove the blob meanwhile:
+    // writing into the removed entry would lose the put (no reader finds it)
+    // and leak its new blocks (#1446). Re-resolve once the token is held and
+    // start over when the map no longer names this entry.
+    std::shared_ptr<BlobInfo> blob_info_ptr;
+    bool blob_found = false;
     clio::run::u64 old_blob_size = 0;
-    if (!blob_found && (task->context_.op_flags_ & Context::kNoFault) == 0) {
-      // FAULT HANDLER (checkpointing / lazy copy): a put into a blob this
-      // tag does not hold yet must materialise the source content FIRST, or
-      // a partial write would leave the untouched remainder of the page
-      // zero instead of carrying the copied-from bytes. A size-0 fault get
-      // asks the handler to materialise without serving data; the put then
-      // proceeds against whatever now exists. NOTE the await breaks the
-      // no-co_await double-create guarantee above, so existence is
-      // re-probed afterwards.
-      clio::run::PoolId fault_pool = clio::run::PoolId::GetNull();
-      std::string fault_params;
-      {
-        std::shared_ptr<TagInfo> ti = tag_id_to_info_.get(tag_id);
-        if (ti != nullptr && !ti->fault_pool_id_.IsNull()) {
-          fault_pool = ti->fault_pool_id_;
-          fault_params = ti->fault_params_.str();
-        }
+    const float score_in = blob_score;
+    const clio::run::u64 lock_tok = reinterpret_cast<clio::run::u64>(task.get());
+    unsigned long long ev_tok0 = 0;
+    for (;;) {
+      // Check if blob exists and resolve score
+      blob_score = score_in;
+      blob_info_ptr = CheckBlobExists(blob_name, tag_id);
+      blob_found = (blob_info_ptr != nullptr);
+      if (blob_found && (task->context_.op_flags_ & Context::kKeepScore)) {
+        blob_score = blob_info_ptr->score_;  // a rewrite in place: the blob stays where its score put it
       }
-      if (!fault_pool.IsNull()) {
-        Context fault_ctx = task->context_;
-        // The sub-task carries the DECODED blob name (incl. any _pi suffix),
-        // so the raw-int32 name flag must not survive into it -- a forwarded
-        // decimal name with the flag still set gets decoded a second time.
-        fault_ctx.op_flags_ &= ~Context::kBlobNameRawInt32;
-        std::snprintf(fault_ctx.fault_params_, Context::kFaultParamsSize,
-                      "%s", fault_params.c_str());
-        auto *fault_ipc = CLIO_CPU_IPC;
-        auto sub = fault_ipc->NewTask<GetBlobTask>(
-            clio::run::CreateTaskId(), fault_pool,
-            clio::run::PoolQuery::Local(), tag_id, blob_name, 0, 0, 0,
-            ctp::ipc::ShmPtr<>::GetNull(), fault_ctx);
-        auto fault_fut = fault_ipc->Send(sub);
-        CLIO_CO_AWAIT(fault_fut);
-        blob_info_ptr = CheckBlobExists(blob_name, tag_id);
-        blob_found = (blob_info_ptr != nullptr);
+      if (blob_score < 0.0f) {
+        blob_score = blob_found ? blob_info_ptr->score_ : 1.0f;
       }
-    }
-    if (!blob_found) {
-      blob_info_ptr = CreateNewBlob(blob_name, tag_id, blob_score);
-      if (!blob_info_ptr) {
+      if (blob_score > 1.0f) {
         task->return_code_ = 5;
         CLIO_CO_RETURN;
       }
-    }
 
-    // Serialize this blob's read-modify-write against other concurrent
-    // PutBlob/Resize tasks for the SAME blob (issue #680 / generic/074). They
-    // hash to the same container and interleave on ONE worker at every co_await
-    // below (ExtendBlob, the sparse-hole zero-fill, ModifyExistingData), racing
-    // on blocks_ (the block layout) and the size read-modify-write — which
-    // corrupts data (fsx O_DIRECT content mismatches). Acquire this blob's write
-    // token; on contention busy-poll by yielding the worker. The busy-poll is
-    // deliberately lost-wakeup-proof: the waiter re-checks the token every time
-    // the worker re-runs it, so there is no wakeup signal that can be missed and
-    // hang the write path. A thread-blocking lock (ctp::Mutex / CoRwLock) is
-    // unusable here — it would deadlock the single worker the instant the holder
-    // suspends at one of those co_awaits. The guard releases the token on EVERY
-    // exit below (normal completion, early CLIO_CO_RETURN, or a thrown
-    // exception).
-    // #680 write-token re-check period; see BlobWriteLockPollUs() (default 10us,
-    // env CLIO_WRITE_TOKEN_POLL_US).
-    clio::run::u64 lock_tok = reinterpret_cast<clio::run::u64>(task.get());
-    clio::run::u64 _tok_spin = 0;  // [HANGWATCH-TOK] stuck-holder probe (#822)
-    const unsigned long long ev_tok0 = clio::run::evlat::Now();  // pb_tok
-    while (!blob_info_ptr->TryLockWrite(lock_tok, "PutBlob",
-                                        GetCurrentTimeNs())) {
-      if ((++_tok_spin % 20000) == 0) {
-        ctp::ipc::atomic_ref<clio::run::u64> _own(blob_info_ptr->write_owner_);
-        const char *site = blob_info_ptr->write_site_;
-        HLOG(kError,
-             "[HANGWATCH-TOK] PutBlob spinning on write token blob='{}' "
-             "owner_tok={} held by {} for {} ms; my_tok={} spins={}",
-             task->GetBlobName(),
-             _own.load(std::memory_order_relaxed),
-             site != nullptr ? site : "?",
-             (GetCurrentTimeNs() - blob_info_ptr->write_since_ns_) / 1e6,
-             lock_tok, _tok_spin);
+      // Create blob metadata if new. CheckBlobExists..CreateNewBlob run with no
+      // intervening co_await, so two concurrent puts to a not-yet-existing blob
+      // cannot double-create it: whichever runs its synchronous prefix second
+      // sees the winner's freshly-inserted blob on its own CheckBlobExists.
+      if (!blob_found && (task->context_.op_flags_ & Context::kNoFault) == 0) {
+        // FAULT HANDLER (checkpointing / lazy copy): a put into a blob this
+        // tag does not hold yet must materialise the source content FIRST, or
+        // a partial write would leave the untouched remainder of the page
+        // zero instead of carrying the copied-from bytes. A size-0 fault get
+        // asks the handler to materialise without serving data; the put then
+        // proceeds against whatever now exists. NOTE the await breaks the
+        // no-co_await double-create guarantee above, so existence is
+        // re-probed afterwards.
+        clio::run::PoolId fault_pool = clio::run::PoolId::GetNull();
+        std::string fault_params;
+        {
+          std::shared_ptr<TagInfo> ti = tag_id_to_info_.get(tag_id);
+          if (ti != nullptr && !ti->fault_pool_id_.IsNull()) {
+            fault_pool = ti->fault_pool_id_;
+            fault_params = ti->fault_params_.str();
+          }
+        }
+        if (!fault_pool.IsNull()) {
+          Context fault_ctx = task->context_;
+          // The sub-task carries the DECODED blob name (incl. any _pi suffix),
+          // so the raw-int32 name flag must not survive into it -- a forwarded
+          // decimal name with the flag still set gets decoded a second time.
+          fault_ctx.op_flags_ &= ~Context::kBlobNameRawInt32;
+          std::snprintf(fault_ctx.fault_params_, Context::kFaultParamsSize,
+                        "%s", fault_params.c_str());
+          auto *fault_ipc = CLIO_CPU_IPC;
+          auto sub = fault_ipc->NewTask<GetBlobTask>(
+              clio::run::CreateTaskId(), fault_pool,
+              clio::run::PoolQuery::Local(), tag_id, blob_name, 0, 0, 0,
+              ctp::ipc::ShmPtr<>::GetNull(), fault_ctx);
+          auto fault_fut = fault_ipc->Send(sub);
+          CLIO_CO_AWAIT(fault_fut);
+          blob_info_ptr = CheckBlobExists(blob_name, tag_id);
+          blob_found = (blob_info_ptr != nullptr);
+        }
       }
-      CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
+      if (!blob_found) {
+        blob_info_ptr = CreateNewBlob(blob_name, tag_id, blob_score);
+        if (!blob_info_ptr) {
+          task->return_code_ = 5;
+          CLIO_CO_RETURN;
+        }
+      }
+
+      // Serialize this blob's read-modify-write against other concurrent
+      // PutBlob/Resize tasks for the SAME blob (issue #680 / generic/074). They
+      // hash to the same container and interleave on ONE worker at every co_await
+      // below (ExtendBlob, the sparse-hole zero-fill, ModifyExistingData), racing
+      // on blocks_ (the block layout) and the size read-modify-write — which
+      // corrupts data (fsx O_DIRECT content mismatches). Acquire this blob's write
+      // token; on contention busy-poll by yielding the worker. The busy-poll is
+      // deliberately lost-wakeup-proof: the waiter re-checks the token every time
+      // the worker re-runs it, so there is no wakeup signal that can be missed and
+      // hang the write path. A thread-blocking lock (ctp::Mutex / CoRwLock) is
+      // unusable here — it would deadlock the single worker the instant the holder
+      // suspends at one of those co_awaits. The guard releases the token on EVERY
+      // exit below (normal completion, early CLIO_CO_RETURN, or a thrown
+      // exception).
+      // #680 write-token re-check period; see BlobWriteLockPollUs() (default 10us,
+      // env CLIO_WRITE_TOKEN_POLL_US).
+      clio::run::u64 _tok_spin = 0;  // [HANGWATCH-TOK] stuck-holder probe (#822)
+      if (PutResolveDelayUs() > 0.0) {
+        CLIO_CO_AWAIT(clio::run::yield(PutResolveDelayUs()));  // tests only
+      }
+      ev_tok0 = clio::run::evlat::Now();  // pb_tok
+      while (!blob_info_ptr->TryLockWrite(lock_tok, "PutBlob",
+                                          GetCurrentTimeNs())) {
+        if ((++_tok_spin % 20000) == 0) {
+          ctp::ipc::atomic_ref<clio::run::u64> _own(blob_info_ptr->write_owner_);
+          const char *site = blob_info_ptr->write_site_;
+          HLOG(kError,
+               "[HANGWATCH-TOK] PutBlob spinning on write token blob='{}' "
+               "owner_tok={} held by {} for {} ms; my_tok={} spins={}",
+               task->GetBlobName(),
+               _own.load(std::memory_order_relaxed),
+               site != nullptr ? site : "?",
+               (GetCurrentTimeNs() - blob_info_ptr->write_since_ns_) / 1e6,
+               lock_tok, _tok_spin);
+        }
+        CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
+      }
+      if (CheckBlobExists(blob_name, tag_id) == blob_info_ptr) break;
+      blob_info_ptr->UnlockWrite(lock_tok);  // deleted while waiting: retry
     }
     BlobWriteLockGuard blob_write_guard(blob_info_ptr.get(), lock_tok);
     clio::run::evlat::Span(clio::run::evlat::kPbTok, ev_tok0,
@@ -2486,6 +2570,7 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     if ((task->flags_ & kCtePutDroppable) && !blob_found &&
         blob_info_ptr->GetTotalSize() == 0) {
       blob_info_ptr->droppable_ = 1;
+      droppable_gen_.fetch_add(1, std::memory_order_relaxed);
       // Persist it. The create record is written before the token is acquired
       // and cannot carry this, so droppability needs its own record or it is
       // lost on replay. Logged once per blob, at the transition.
@@ -2562,7 +2647,6 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     old_blob_size = blob_info_ptr->GetTotalSize();
     // kCtePutAppend: the write position is the blob's size as it stands under
     // the token, read just above. The caller's offset_ input is ignored. Every
-    // later use of `offset` (extend, hole fill, modify, WAL, telemetry, size
     // accounting, generation stamp, SLOW-PUT) sees this resolved value.
     if (task->flags_ & kCtePutAppend) {
       offset = old_blob_size;
@@ -2571,6 +2655,11 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     // the last block's index and its start offset in the blob (blocks' sizes sum
     // to old_blob_size, so the last block starts at old_blob_size - its size).
     const size_t old_num_blocks = blob_info_ptr->blocks_.size();
+    // #1488: the layout before this put, so the WAL logs only what changed.
+    const std::vector<WalBlockKey> wal_before =
+        (!task->context_.emulate_ && !blob_txn_logs_.empty())
+            ? WalLayoutKeys(blob_info_ptr->blocks_)
+            : std::vector<WalBlockKey>();
     const clio::run::u64 old_last_blk_size =
         (old_num_blocks > 0)
             ? blob_info_ptr->blocks_[old_num_blocks - 1].size_
@@ -2592,10 +2681,15 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     // in the first place.
     const auto pi_ext0 = std::chrono::steady_clock::now();
     const unsigned long long ev_al0 = clio::run::evlat::Now();  // pb_alloc
+    // Emulated puts write no data and log no layout (#747), so their
+    // replace-shrink logs none either.
+    const BlobWalKey put_wal_key{tag_id, &blob_name};
     CLIO_CO_AWAIT(PlaceBlobBytes(*blob_info_ptr, task->flags_, offset, size,
                                  blob_score,
                                  task->context_.min_persistence_level_,
-                                 task->context_.preallocate_, alloc_result));
+                                 task->context_.preallocate_, alloc_result,
+                                 task->context_.emulate_ ? nullptr
+                                                         : &put_wal_key));
     clio::run::evlat::Span(clio::run::evlat::kPbAlloc, ev_al0,
                            clio::run::evlat::Now());
     const auto pi_ext1 = std::chrono::steady_clock::now();
@@ -2799,25 +2893,13 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     // Skipped in emulation mode (issue #747): emulated puts are training
     // traffic, not recoverable state — no data was written, so replaying
     // their block layout after a crash would resurrect garbage.
+    // Only the blocks from the first one this put changed (#1488); the
+    // whole layout when that is the first block.
     if (!task->context_.emulate_ && !blob_txn_logs_.empty() &&
         !blob_info_ptr->blocks_.empty()) {
-      clio::run::u32 wid = CLIO_CUR_WORKER->GetWorkerStats().worker_id_;
-      TxnExtendBlob txn;
-      txn.wall_ns_ = GetWallTimeNs();  // a put changed the content (#796)
-      txn.tag_major_ = tag_id.major_;
-      txn.tag_minor_ = tag_id.minor_;
-      txn.blob_name_ = blob_name;
-      for (const auto &blk : blob_info_ptr->blocks_) {
-        TxnExtendBlobBlock tb;
-        tb.bdev_major_ = blk.bdev_client_.pool_id_.major_;
-        tb.bdev_minor_ = blk.bdev_client_.pool_id_.minor_;
-        tb.target_query_ = blk.target_query_;
-        tb.target_offset_ = blk.target_offset_;
-        tb.size_ = blk.size_;
-        txn.new_blocks_.push_back(tb);
-      }
-      blob_txn_logs_[wid % blob_txn_logs_.size()]->Log(TxnType::kExtendBlob,
-                                                       txn);
+      LogPutLayout(tag_id, blob_name, *blob_info_ptr,
+                   FirstChangedBlock(wal_before, blob_info_ptr->blocks_),
+                   GetWallTimeNs());  // a put changed the content (#796)
       if (TracePutEnv()) {
         HLOG(kInfo, "[TRACE-PUT] wal blob='{}' off={} size={} nblocks={} size_now={} tok={}",
              blob_name, offset, size, blob_info_ptr->blocks_.size(),
@@ -2915,7 +2997,6 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
       }
     }
 
-    // Update compression metadata (provenance/telemetry; see BlobInfo).
     // Unconditional like the fields themselves (unified Context layout).
     blob_info_ptr->compress_lib_ = context.compress_lib_;
     blob_info_ptr->compress_preset_ = context.compress_preset_;
@@ -3013,8 +3094,6 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
       }
     }
 
-    LogTelemetry(CteOp::kPutBlob, offset, size, tag_id, now,
-                 blob_info_ptr->last_read_);
     // issue #886 distributed coherence: a primary write invalidates every
     // registered remote cached copy BEFORE the put completes, so after an
     // acked write no node can serve its stale cache — its next read misses
@@ -3901,9 +3980,6 @@ clio::run::TaskResume Runtime::GetBlobImpl(clio::run::shared_ptr<TaskT> &task) {
       }
     }
 
-    // Log telemetry and success messages after releasing lock
-    LogTelemetry(CteOp::kGetBlob, offset, size, tag_id,
-                 blob_info_ptr->last_modified_, now);
 
     task->return_code_ = 0;
 
@@ -4050,6 +4126,12 @@ clio::run::TaskResume Runtime::ReorganizeBlobInternal(
                                    GetCurrentTimeNs())) {
       CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
     }
+    if (CheckBlobExists(blob_name, tag_id) != blob_info_ptr) {
+      // #1446: the blob was deleted while this waited for its token.
+      blob_info.UnlockWrite(lock_tok);
+      rc = 3;  // Blob not found
+      CLIO_CO_RETURN;
+    }
     BlobWriteLockGuard blob_write_guard(&blob_info, lock_tok);
 
     // Step 3: Check if score needs updating. Read UNDER the token — a writer
@@ -4107,9 +4189,26 @@ clio::run::TaskResume Runtime::ReorganizeBlobInternal(
         while (blob_info.HasReadPins()) {
           CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
         }
-        clio::run::u32 free_rc = 0;
-        CLIO_CO_AWAIT(FreeAllBlobBlocks(blob_info, free_rc));
+        // Empty the primary and log kClearBlob BEFORE the free (#1513): a
+        // free is durable at once in the bdev's allocator log, and a record
+        // logged after it could be lost to a kill, replaying the primary
+        // onto extents another blob was given.
+        BlobInfo old_primary;
+        old_primary.blocks_ = std::move(blob_info.blocks_);
+        blob_info.blocks_.clear();
+        blob_info.total_size_cache_ = 0;
         blob_info.BumpPlacementGen();
+        if (!blob_txn_logs_.empty()) {
+          clio::run::u32 wid = CLIO_CUR_WORKER->GetWorkerStats().worker_id_;
+          TxnClearBlob txn;
+          txn.tag_major_ = tag_id.major_;
+          txn.tag_minor_ = tag_id.minor_;
+          txn.blob_name_ = blob_name;
+          blob_txn_logs_[wid % blob_txn_logs_.size()]->Log(TxnType::kClearBlob,
+                                                           txn);
+        }
+        clio::run::u32 free_rc = 0;
+        CLIO_CO_AWAIT(FreeAllBlobBlocks(old_primary, free_rc));
         if (blob_info.score_ != new_score) snapshot_dirty_.store(true);
         blob_info.score_ = new_score;
         // The primary's bytes leave the tag (same bookkeeping as DelBlob):
@@ -4124,17 +4223,8 @@ clio::run::TaskResume Runtime::ReorganizeBlobInternal(
             }
           }
         }
-        // WAL: kClearBlob replays as "primary emptied"; the replica records
-        // replay separately and rebuild the persistent copies.
-        if (!blob_txn_logs_.empty()) {
-          clio::run::u32 wid = CLIO_CUR_WORKER->GetWorkerStats().worker_id_;
-          TxnClearBlob txn;
-          txn.tag_major_ = tag_id.major_;
-          txn.tag_minor_ = tag_id.minor_;
-          txn.blob_name_ = blob_name;
-          blob_txn_logs_[wid % blob_txn_logs_.size()]->Log(TxnType::kClearBlob,
-                                                           txn);
-        }
+        // (kClearBlob, logged above, replays as "primary emptied"; the
+        // replica records replay separately and rebuild the copies.)
         HLOG(kDebug,
              "ReorganizeBlob: dropped primary of blob={} (new_score={} < "
              "persistent replica score {})",
@@ -4398,6 +4488,12 @@ clio::run::TaskResume Runtime::ReorganizeReplicaInternal(
     while (!blob_info.TryLockWrite(lock_tok, "ReorganizeReplica",
                                    GetCurrentTimeNs())) {
       CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
+    }
+    if (CheckBlobExists(blob_name, tag_id) != blob_info_ptr) {
+      // #1446: the blob was deleted while this waited for its token.
+      blob_info.UnlockWrite(lock_tok);
+      rc = 3;  // Blob not found
+      CLIO_CO_RETURN;
     }
     {
       // min_score floor (issue #886 cache chimod): the organizer never
@@ -5059,78 +5155,6 @@ clio::run::TaskResume Runtime::PodMultiScore(
   CLIO_CO_RETURN;
 }
 
-// Periodic internal data-organizer driver (issue #738). All organization
-// logic lives in the configured DataOrganizer; this handler only delegates.
-clio::run::TaskResume Runtime::DynamicReorganize(
-    clio::run::shared_ptr<DynamicReorganizeTask> &task) {
-  CLIO_TASK_BODY_BEGIN
-  // A stopping runtime starts no new moves (#1137).
-  if (organizer_ && !stopping_.load(std::memory_order_acquire)) {
-    CLIO_CO_AWAIT(organizer_->Reorganize(this, task->replica_id_));
-  }
-  task->return_code_ = 0;
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
-
-void Runtime::CollectOrganizerBlobStats(clio::run::u32 replica_id,
-                                        std::vector<OrganizerBlobStat> &out) {
-  clio::run::u32 num_replicas =
-      std::max(1u, config_.organizer_.organizer_tasks_);
-  std::hash<std::string> hasher;
-  tag_blob_name_to_info_.for_each(
-      [&](const std::string &key,
-          const std::shared_ptr<BlobInfo> &blob_info_sp) {
-        const BlobInfo &blob_info = *blob_info_sp;
-        // Skip empty blobs (nothing to move) and blobs owned by another
-        // organizer replica. The key hash partitions the blob space
-        // disjointly across the `organizer_tasks` periodic replicas.
-        if (blob_info.blocks_.empty()) return;
-        // Skip blobs whose access timestamps have not been written yet. A
-        // BlobInfo is constructed with last_modified_/last_read_ zeroed and
-        // stamped shortly after (PutBlobImpl), so a periodic organizer round
-        // can observe one in between. Scoring it would treat the zero as a
-        // real timestamp and derive an age from the steady_clock epoch — see
-        // the sentinel note in FrecencyDataOrganizer::ComputeScore (#792).
-        // Skipping costs nothing: the next round rescores it correctly.
-        if (blob_info.last_modified_ == 0 && blob_info.last_read_ == 0) return;
-        if (num_replicas > 1 && (hasher(key) % num_replicas) != replica_id) {
-          return;
-        }
-
-        OrganizerBlobStat stat;
-        stat.blob_name_ = blob_info.blob_name_.str();
-        stat.score_ = blob_info.score_;
-        stat.last_modified_ = blob_info.last_modified_;
-        stat.last_read_ = blob_info.last_read_;
-        stat.access_count_ = blob_info.access_count_;
-        stat.size_ = blob_info.GetTotalSize();
-
-        // Parse tag_id from the composite key "major.minor.blob_name"
-        // (same scheme FlushData uses).
-        size_t first_dot = key.find('.');
-        size_t second_dot = key.find('.', first_dot + 1);
-        if (first_dot == std::string::npos ||
-            second_dot == std::string::npos) {
-          return;
-        }
-        stat.tag_id_.major_ =
-            static_cast<clio::run::u32>(std::stoul(key.substr(0, first_dot)));
-        stat.tag_id_.minor_ = static_cast<clio::run::u32>(std::stoul(
-            key.substr(first_dot + 1, second_dot - first_dot - 1)));
-
-        // The canonical tag name, so a policy can recognise a tag family
-        // (checkpoints, scratch, ...) without a lookup of its own. Missing
-        // tags (deleted mid-round) leave it empty rather than skipping the
-        // blob: the stat is still true, the name is just not known.
-        if (tag_id_to_info_.contains(stat.tag_id_)) {
-          std::shared_ptr<TagInfo> ti = tag_id_to_info_.get(stat.tag_id_);
-          if (ti) stat.tag_name_ = ti->tag_name_.str();
-        }
-        out.push_back(std::move(stat));
-      });
-}
-
 clio::run::TaskResume Runtime::MultiDelBlob(
     clio::run::shared_ptr<MultiDelBlobTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -5264,6 +5288,13 @@ clio::run::TaskResume Runtime::DeleteBlobsPlanned(
       while (!info->TryLockWrite(tok, "DelTag", GetCurrentTimeNs())) {
         CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
       }
+      if (CheckBlobExists(e.name_, e.tag_) != info) {
+        // #1446: deleted while this waited for its token: nothing to free
+        // (freeing its blocks again would double-free them).
+        info->UnlockWrite(tok);
+        plan.pop_back();
+        continue;
+      }
       write_guards.push_back(std::make_unique<BlobWriteLockGuard>(info.get(), tok));
       // COPY-ON-WRITE: lazy copies must hold the blob before it is freed. On
       // failure the blob is kept (its snapshot would otherwise be lost).
@@ -5297,13 +5328,24 @@ clio::run::TaskResume Runtime::DeleteBlobsPlanned(
       }
       CollectBlobBlocks(*info, &free_plan);
     }
+    // Unpublish and WAL-log every blob BEFORE its blocks go back: the bdev
+    // logs a free at once, and a kill between that free and a later delete
+    // record replayed the blob onto extents another blob then took (#1513).
+    const Entry *kill_hook = nullptr;  // test hook (#1513)
+    for (Entry &e : plan) {
+      if (kill_hook == nullptr && KillAfterFreeArmed(e.name_) &&
+          HasDurableBlock(e.info_->blocks_)) {
+        kill_hook = &e;
+      }
+      FinishBlobDelete(e.tag_, e.name_, *e.info_, e.size_);
+    }
     // ONE FreeBlocks per pool for every blob of the plan.
     CLIO_CO_AWAIT(FreeBlocksByPool(free_plan));
+    if (kill_hook != nullptr) KillAfterFree(kill_hook->name_);
     for (Entry &e : plan) {
       e.info_->blocks_.clear();
       e.info_->total_size_cache_ = 0;
       e.info_->BumpPlacementGen();
-      FinishBlobDelete(e.tag_, e.name_, *e.info_, e.size_);
     }
     if (deleted != nullptr) *deleted = static_cast<clio::run::u32>(plan.size());
     // Guards release (drain, then write tokens) as the scope ends.
@@ -5341,9 +5383,7 @@ void Runtime::FinishBlobDelete(const TagId &tag_id, const std::string &blob_name
     BlobIndexErase(compound_key);
   }
 
-  // Step 6: Log telemetry for DelBlob operation
   auto now = GetCurrentTimeNs();
-  LogTelemetry(CteOp::kDelBlob, 0, blob_size, tag_id, now, now);
 
   // WAL: log blob deletion
   if (!blob_txn_logs_.empty()) {
@@ -5399,6 +5439,13 @@ clio::run::TaskResume Runtime::DelBlob(clio::run::shared_ptr<DelBlobTask> &task)
                                         GetCurrentTimeNs())) {
       CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
     }
+    if (CheckBlobExists(blob_name, tag_id) != blob_info_ptr) {
+      // #1446: another delete removed it while this waited for the token;
+      // freeing its blocks again would double-free them.
+      blob_info_ptr->UnlockWrite(lock_tok);
+      task->return_code_ = 1;  // Blob not found
+      CLIO_CO_RETURN;
+    }
     BlobWriteLockGuard blob_write_guard(blob_info_ptr.get(), lock_tok);
 
     // COPY-ON-WRITE: lazy copies must hold this blob's bytes before it is freed.
@@ -5446,18 +5493,23 @@ clio::run::TaskResume Runtime::DelBlob(clio::run::shared_ptr<DelBlobTask> &task)
       rep.total_size_cache_ = 0;
     }
 
-    // Step 2.5: Free all blocks back to their targets before removing blob.
+    // Step 2.5: unpublish the blob and log its delete, THEN free its blocks.
+    // The bdev records a free at once (its allocator log survives a kill), so
+    // the delete record must already be there: logged after, a kill in
+    // between replayed the blob onto extents the next allocation took --
+    // another file's page read back as this one's (#1513). Killed after the
+    // log and before the free, the extents only leak.
+    const bool kill_hook = KillAfterFreeArmed(blob_name) &&
+                           HasDurableBlock(blob_info_ptr->blocks_);
+    FinishBlobDelete(tag_id, blob_name, *blob_info_ptr, blob_size);
     clio::run::u32 free_result = 0;
     CLIO_CO_AWAIT(FreeAllBlobBlocks(*blob_info_ptr, free_result));
     if (free_result != 0) {
       HLOG(kWarning,
-           "Failed to free some blocks for blob={}, continuing with deletion",
+           "Failed to free some blocks for blob={}; the blob is deleted",
            blob_name);
-      // Continue with deletion even if freeing fails to avoid orphaned blob
-      // entries
     }
-
-    FinishBlobDelete(tag_id, blob_name, *blob_info_ptr, blob_size);
+    if (kill_hook) KillAfterFree(blob_name);
 
     // Success
     task->return_code_ = 0;
@@ -5493,6 +5545,12 @@ clio::run::TaskResume Runtime::ReclaimCacheReplica(const TagId &tag_id,
     while (!blob_info_ptr->TryLockWrite(lock_tok, "ReclaimCacheReplica",
                                         GetCurrentTimeNs())) {
       CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
+    }
+    if (CheckBlobExists(blob_name, tag_id) != blob_info_ptr) {
+      // #1446: the blob was deleted while this waited for its token.
+      blob_info_ptr->UnlockWrite(lock_tok);
+      rc = 1;
+      CLIO_CO_RETURN;
     }
     BlobWriteLockGuard guard(blob_info_ptr.get(), lock_tok);
     int idx = blob_info_ptr->CacheReplicaIndex(/*create=*/false);
@@ -5721,7 +5779,6 @@ clio::run::TaskResume Runtime::Evict(clio::run::shared_ptr<EvictTask> &task) {
             });
 
   // 3. Evict lowest-score-first until the byte budget is met. Reuse the DelBlob
-  //    path (frees blocks back to the tier + removes metadata + WAL/telemetry);
   //    each of these blobs hashes to THIS container, so AsyncDelBlob routes back
   //    here. Await serially so bytes_evicted_ reflects only confirmed frees and
   //    we can stop as soon as the budget is satisfied.
@@ -5749,21 +5806,6 @@ clio::run::TaskResume Runtime::Evict(clio::run::shared_ptr<EvictTask> &task) {
 
 
 
-/**
- * Store the organizer phase hint. The value is opaque here: it is published to
- * organizer_hint_ for DataOrganizer::Reorganize to read on its next round via
- * OrganizerHint(). Broadcast, so every container ends up with the same value.
- * @param task carries the hint in hint_
- */
-clio::run::TaskResume Runtime::ReorganizeHint(
-    clio::run::shared_ptr<ReorganizeHintTask> &task) {
-  CLIO_TASK_BODY_BEGIN
-  organizer_hint_.store(task->hint_, std::memory_order_relaxed);
-  task->SetReturnCode(0);
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
-
 clio::run::TaskResume Runtime::MultiPutBlob(
     clio::run::shared_ptr<MultiPutBlobTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -5780,7 +5822,17 @@ clio::run::TaskResume Runtime::MultiPutBlob(
     task->SetReturnCode(batch.descs_.empty() ? 0 : 1);
     CLIO_CO_RETURN;
   }
+  // A flush batch can hold thousands of records; running them all without
+  // yielding held one worker for seconds, and every task queued behind it
+  // (file creates, reads) waited that long. Yield between runs once this
+  // task has worked kBatchYieldNs since it last yielded.
+  constexpr clio::run::u64 kBatchYieldNs = 2000000;  // 2 ms
+  clio::run::u64 since_yield_ns = GetCurrentTimeNs();
   for (size_t bi = 0; bi < batch.size();) {
+    if (GetCurrentTimeNs() - since_yield_ns >= kBatchYieldNs) {
+      CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
+      since_yield_ns = GetCurrentTimeNs();
+    }
     // RUN of consecutive records for one (tag, blob), shipped as ONE nested
     // VECTORED put (issue #820): one write-token acquire, one blob sizing,
     // one metadata mutation for the whole run instead of one each, with
@@ -5945,6 +5997,13 @@ clio::run::TaskResume Runtime::TruncateBlob(clio::run::shared_ptr<TruncateBlobTa
                                         GetCurrentTimeNs())) {
       CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
     }
+    if (CheckBlobExists(blob_name, tag_id) != blob_info_ptr) {
+      // #1446: deleted while this waited for its token: nothing is left to
+      // truncate (a missing blob is empty).
+      blob_info_ptr->UnlockWrite(lock_tok);
+      task->return_code_ = 0;
+      CLIO_CO_RETURN;
+    }
     BlobWriteLockGuard blob_write_guard(blob_info_ptr.get(), lock_tok);
 
     // Read sizes UNDER the token — a prior holder we waited on may have resized
@@ -5966,8 +6025,9 @@ clio::run::TaskResume Runtime::TruncateBlob(clio::run::shared_ptr<TruncateBlobTa
     // path drains in-flight readers itself before freeing dropped extents
     // (issue #753, reader half) — see ResizeBlob.
     clio::run::u32 resize_result = 0;
+    const BlobWalKey wal_key{tag_id, &blob_name};
     CLIO_CO_AWAIT(ResizeBlob(*blob_info_ptr, new_size, blob_score,
-                        resize_result, 0));
+                        resize_result, 0, nullptr, &wal_key));
     if (resize_result != 0) {
       task->return_code_ = 10 + resize_result;
       CLIO_CO_RETURN;
@@ -6142,14 +6202,25 @@ std::string JoinNameList(const std::vector<std::string> &names) {
   return out;
 }
 
-/** One step record. */
+/**
+ * One step record.
+ * @param op the step
+ * @param tag the tag it names
+ * @param name the name
+ * @param flags kTn* step flags
+ * @param name2 the new name (kHomeRename)
+ * @param ver the name version the step carries (kNameVerNone: unversioned)
+ * @return the record
+ */
 TagNameOpRec NameStep(TagNameOp op, const TagId &tag, const std::string &name,
                       clio::run::u64 flags = 0,
-                      const std::string &name2 = std::string()) {
+                      const std::string &name2 = std::string(),
+                      clio::run::u64 ver = kNameVerNone) {
   TagNameOpRec r;
   r.op_ = op;
   r.tag_ = tag;
   r.flags_ = flags;
+  r.ver_ = ver;
   r.name_ = name;
   r.name2_ = name2;
   return r;
@@ -6273,7 +6344,6 @@ clio::run::TaskResume Runtime::DelTagShare(TagId tag_id, bool *found) {
     }
     if (*found) {
       auto now = GetCurrentTimeNs();
-      LogTelemetry(CteOp::kDelTag, 0, total_size, tag_id, now, now);
     }
   }
   CLIO_CO_RETURN;
@@ -6539,9 +6609,6 @@ clio::run::TaskResume Runtime::GetTagSize(clio::run::shared_ptr<GetTagSizeTask> 
     tag_info_ptr->last_read_ = GetWallTimeNs()  /* atime: wall clock */;
     task->return_code_ = 0;
 
-    // Log telemetry for GetTagSize operation
-    LogTelemetry(CteOp::kGetTagSize, 0, tag_info_ptr->total_size_, tag_id,
-                 tag_info_ptr->last_modified_, now);
 
     HLOG(kDebug, "GetTagSize successful: tag_id={},{}, total_size={}",
          tag_id.major_, tag_id.minor_, task->tag_size_);
@@ -6658,7 +6725,178 @@ bool Runtime::UnbindNameLocal(const std::string &name, const TagId &id) {
   return true;
 }
 
+namespace {
+
+/**
+ * Add a name to a tag's name list: canonical when it has none, else an alias
+ * (a name already listed is left as is).
+ * @param t the tag's info
+ * @param n the name
+ */
+void ListAddName(TagInfo &t, const std::string &n) {
+  if (t.tag_name_.empty()) {
+    t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, n);
+    return;
+  }
+  if (t.tag_name_.str() == n) return;
+  for (size_t i = 0; i < t.aliases_.size(); ++i) {
+    if (t.aliases_[i].str() == n) return;
+  }
+  t.aliases_.push_back(clio::run::priv::string(CLIO_PRIV_ALLOC, n));
+}
+
+/**
+ * Remove a name from a tag's name list, promoting the first alias when it
+ * was the canonical name.
+ * @param t the tag's info
+ * @param n the name
+ */
+void ListRemoveName(TagInfo &t, const std::string &n) {
+  if (t.tag_name_.str() == n) {
+    std::string promoted;
+    if (!t.aliases_.empty()) {
+      promoted = t.aliases_[0].str();
+      t.aliases_.erase(t.aliases_.begin());
+    }
+    t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, promoted);
+    return;
+  }
+  for (size_t i = 0; i < t.aliases_.size(); ++i) {
+    if (t.aliases_[i].str() == n) {
+      t.aliases_.erase(t.aliases_.begin() + i);
+      return;
+    }
+  }
+}
+
+/**
+ * Replace `from` with `to` in a tag's name list, in place (so a canonical
+ * name stays canonical). A list without `from` just gains `to`; a list that
+ * already holds `to` just loses `from`.
+ * @param t the tag's info
+ * @param from the old name
+ * @param to the new name
+ */
+void ListRenameName(TagInfo &t, const std::string &from,
+                    const std::string &to) {
+  bool has_to = t.tag_name_.str() == to;
+  for (size_t i = 0; !has_to && i < t.aliases_.size(); ++i) {
+    has_to = t.aliases_[i].str() == to;
+  }
+  if (has_to) {
+    if (from != to) ListRemoveName(t, from);
+    return;
+  }
+  if (t.tag_name_.str() == from) {
+    t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, to);
+    return;
+  }
+  for (size_t i = 0; i < t.aliases_.size(); ++i) {
+    if (t.aliases_[i].str() == from) {
+      t.aliases_[i] = clio::run::priv::string(CLIO_PRIV_ALLOC, to);
+      return;
+    }
+  }
+  ListAddName(t, to);  // never had the old name: just a bind
+}
+
+}  // namespace
+
+bool Runtime::NameStepStale(const std::string &name, clio::run::u64 ver) {
+  if (ver == kNameVerNone) return false;
+  const clio::run::u64 now_ms = SteadyNowMs();
+  SweepNameVersions(now_ms);
+  auto it = name_vers_.find(name);
+  if (it != name_vers_.end() && it->second.ver_ > ver) return true;
+  if (ver == kNameVerFirst) return false;  // a first change remembers nothing
+  if (it == name_vers_.end()) {
+    name_vers_.emplace(name, NameVersion{ver, now_ms});
+  } else {
+    if (it->second.ver_ == ver) return false;  // a re-sent step
+    it->second = NameVersion{ver, now_ms};
+  }
+  LogNameVersion(name, ver);
+  return false;
+}
+
+void Runtime::SweepNameVersions(clio::run::u64 now_ms) {
+  if (now_ms - name_vers_swept_ms_ < kNameVersionSweepMs) return;
+  name_vers_swept_ms_ = now_ms;
+  for (auto it = name_vers_.begin(); it != name_vers_.end();) {
+    if (now_ms - it->second.at_ms_ >= kNameVersionTtlMs) {
+      it = name_vers_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void Runtime::LogNameVersion(const std::string &name, clio::run::u64 ver) {
+  if (tag_txn_logs_.empty()) return;
+  TxnNameVersion txn;
+  txn.name_ = name;
+  txn.ver_ = ver;
+  const clio::run::u32 wid = CLIO_CUR_WORKER->GetWorkerStats().worker_id_;
+  tag_txn_logs_[wid % tag_txn_logs_.size()]->Log(TxnType::kNameVersion, txn);
+}
+
+void Runtime::RestoreNameVersion(const std::string &name, clio::run::u64 ver) {
+  std::lock_guard<std::mutex> g(tag_names_mu_);
+  NameVersion &v = name_vers_[name];
+  if (ver > v.ver_) v.ver_ = ver;
+  v.at_ms_ = SteadyNowMs();  // a restored version gets a full TTL
+}
+
 TagNameOpRec Runtime::ApplyNameStep(const TagNameOpRec &r) {
+  switch (r.op_) {
+    case TagNameOp::kBind:
+    case TagNameOp::kUnbind:
+    case TagNameOp::kLookup:
+      return ApplyBindStep(r);
+    default:
+      return ApplyHomeStep(r);
+  }
+}
+
+TagNameOpRec Runtime::ApplyBindStep(const TagNameOpRec &r) {
+  TagNameOpRec out;
+  out.tag_ = r.tag_;
+  auto done = [&out](clio::run::u32 rc) {
+    out.op_ = static_cast<TagNameOp>(rc);
+    return out;
+  };
+  switch (r.op_) {
+    case TagNameOp::kBind: {
+      // A newer change of the name already landed here: this one is moot.
+      if (NameStepStale(r.name_, r.ver_)) return done(kTnOk);
+      TagId *bound = tag_name_to_id_.find(r.name_);
+      if (bound != nullptr && !(*bound == r.tag_)) {
+        if ((r.flags_ & kTnReplace) == 0) {
+          out.tag_ = *bound;
+          return done(kTnTaken);
+        }
+        // Report the tag that lost the name: its home must drop it too.
+        out.flags_ = (static_cast<clio::run::u64>(bound->major_) << 32) |
+                   bound->minor_;
+      }
+      if (bound == nullptr || !(*bound == r.tag_)) BindNameLocal(r.name_, r.tag_);
+      return done(kTnOk);
+    }
+    case TagNameOp::kUnbind:
+      // An unbind leaves the name's version behind (a tombstone): an add
+      // older than it, arriving late, is dropped.
+      if (NameStepStale(r.name_, r.ver_)) return done(kTnOk);
+      return done(UnbindNameLocal(r.name_, r.tag_) ? kTnOk : kTnMissing);
+    default: {  // kLookup
+      TagId *bound = tag_name_to_id_.find(r.name_);
+      if (bound == nullptr) return done(kTnMissing);
+      out.tag_ = *bound;
+      return done(kTnOk);
+    }
+  }
+}
+
+TagNameOpRec Runtime::ApplyHomeStep(const TagNameOpRec &r) {
   TagNameOpRec out;
   out.tag_ = r.tag_;
   auto done = [&out](clio::run::u32 rc) {
@@ -6674,84 +6912,40 @@ TagNameOpRec Runtime::ApplyNameStep(const TagNameOpRec &r) {
     std::shared_ptr<TagInfo> now = tag_id_to_info_.get(r.tag_);
     if (now != nullptr) LogTagIdentity(r.tag_, *now);
   };
-  auto add = [&r](TagInfo &t, const std::string &n) {
-    if (t.tag_name_.empty()) {
-      t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, n);
-      return;
-    }
-    if (t.tag_name_.str() == n) return;
-    for (size_t i = 0; i < t.aliases_.size(); ++i) {
-      if (t.aliases_[i].str() == n) return;
-    }
-    t.aliases_.push_back(clio::run::priv::string(CLIO_PRIV_ALLOC, n));
-    (void)r;
-  };
-  auto remove = [](TagInfo &t, const std::string &n) {
-    if (t.tag_name_.str() == n) {
-      std::string promoted;
-      if (!t.aliases_.empty()) {
-        promoted = t.aliases_[0].str();
-        t.aliases_.erase(t.aliases_.begin());
-      }
-      t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, promoted);
-      return;
-    }
-    for (size_t i = 0; i < t.aliases_.size(); ++i) {
-      if (t.aliases_[i].str() == n) {
-        t.aliases_.erase(t.aliases_.begin() + i);
-        return;
-      }
-    }
+  auto clear = [](TagInfo &t) {
+    t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, std::string());
+    t.aliases_.clear();
   };
   std::shared_ptr<TagInfo> cur;
   switch (r.op_) {
-    case TagNameOp::kBind: {
-      TagId *bound = tag_name_to_id_.find(r.name_);
-      if (bound != nullptr && !(*bound == r.tag_)) {
-        if ((r.flags_ & kTnReplace) == 0) {
-          out.tag_ = *bound;
-          return done(kTnTaken);
-        }
-        // Report the tag that lost the name: its home must drop it too.
-        out.flags_ = (static_cast<clio::run::u64>(bound->major_) << 32) |
-                   bound->minor_;
-      }
-      if (bound == nullptr || !(*bound == r.tag_)) BindNameLocal(r.name_, r.tag_);
-      return done(kTnOk);
-    }
-    case TagNameOp::kUnbind:
-      return done(UnbindNameLocal(r.name_, r.tag_) ? kTnOk : kTnMissing);
-    case TagNameOp::kLookup: {
-      TagId *bound = tag_name_to_id_.find(r.name_);
-      if (bound == nullptr) return done(kTnMissing);
-      out.tag_ = *bound;
-      return done(kTnOk);
-    }
     case TagNameOp::kHomeAdd:
+      if (NameStepStale(r.name_, r.ver_)) return done(kTnOk);
       if ((r.flags_ & kTnMustExist) != 0 && !tag_id_to_info_.contains(r.tag_)) {
         return done(kTnMissing);
       }
-      edit_names([&](TagInfo &t) { add(t, r.name_); });
+      edit_names([&](TagInfo &t) { ListAddName(t, r.name_); });
       return done(kTnOk);
     case TagNameOp::kHomeRemove:
+      if (NameStepStale(r.name_, r.ver_)) return done(kTnOk);
       if (!tag_id_to_info_.contains(r.tag_)) return done(kTnMissing);
-      edit_names([&](TagInfo &t) { remove(t, r.name_); });
+      edit_names([&](TagInfo &t) { ListRemoveName(t, r.name_); });
       return done(kTnOk);
-    case TagNameOp::kHomeRename:
-      edit_names([&](TagInfo &t) {
-        if (t.tag_name_.str() == r.name_) {
-          t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, r.name2_);
-          return;
+    case TagNameOp::kHomeRename: {
+      // Each half stands on its own version: the old name is dropped unless
+      // a newer change of it landed, the new one added likewise.
+      const bool drop = !NameStepStale(r.name_, r.ver_);
+      const bool add = !NameStepStale(r.name2_, r.ver_);
+      if (drop && add) {
+        edit_names([&](TagInfo &t) { ListRenameName(t, r.name_, r.name2_); });
+      } else if (drop) {
+        if (tag_id_to_info_.contains(r.tag_)) {
+          edit_names([&](TagInfo &t) { ListRemoveName(t, r.name_); });
         }
-        for (size_t i = 0; i < t.aliases_.size(); ++i) {
-          if (t.aliases_[i].str() == r.name_) {
-            t.aliases_[i] = clio::run::priv::string(CLIO_PRIV_ALLOC, r.name2_);
-            return;
-          }
-        }
-        add(t, r.name2_);  // never had the old name: just a bind
-      });
+      } else if (add) {
+        edit_names([&](TagInfo &t) { ListAddName(t, r.name2_); });
+      }
       return done(kTnOk);
+    }
     case TagNameOp::kHomeUnlink: {
       cur = tag_id_to_info_.get(r.tag_);
       std::vector<std::string> names;
@@ -6767,27 +6961,20 @@ TagNameOpRec Runtime::ApplyNameStep(const TagNameOpRec &r) {
       }
       if (!listed) return done(kTnOk);  // a stale binding: unbind just it
       if (!canonical || ((r.flags_ & kTnPosix) != 0 && names.size() > 1)) {
-        edit_names([&](TagInfo &t) { remove(t, r.name_); });
+        edit_names([&](TagInfo &t) { ListRemoveName(t, r.name_); });
         return done(kTnOk);
       }
-      edit_names([](TagInfo &t) {
-        t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, std::string());
-        t.aliases_.clear();
-      });
+      edit_names(clear);
       out.name_ = JoinNameList(names);
       return done(kTnDeleted);
     }
-    case TagNameOp::kHomeDrop: {
+    case TagNameOp::kHomeDrop:
       cur = tag_id_to_info_.get(r.tag_);
       if (cur != nullptr) {
         out.name_ = JoinNameList(NamesOf(*cur));
-        edit_names([](TagInfo &t) {
-          t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, std::string());
-          t.aliases_.clear();
-        });
+        edit_names(clear);
       }
       return done(kTnDeleted);
-    }
     case TagNameOp::kHomeNames:
       cur = tag_id_to_info_.get(r.tag_);
       if (cur == nullptr) return done(kTnMissing);
@@ -6853,7 +7040,8 @@ clio::run::TaskResume Runtime::SendNameSteps(std::vector<TagNameOpRec> steps,
       std::string buf;
       for (size_t i : grp.second) {
         const TagNameOpRec &r = steps[i];
-        EncodeTagNameOp(&buf, r.op_, r.tag_, r.flags_, r.name_, r.name2_);
+        EncodeTagNameOp(&buf, r.op_, r.tag_, r.flags_, r.name_, r.name2_,
+                        r.ver_);
       }
       futs.push_back(client_.AsyncUpdateTagNames(
           buf, clio::run::PoolQuery::DirectId(
@@ -6886,6 +7074,99 @@ clio::run::TaskResume Runtime::SendNameSteps(std::vector<TagNameOpRec> steps,
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
+
+namespace {
+
+/**
+ * Expand one caller op (kAddName / kRemoveName / kRename, tag resolved) into
+ * its per-container steps, each carrying the op's name version.
+ * @param o the op
+ * @param steps receives its steps, in the order they apply
+ */
+void AppendCallerSteps(const TagNameOpRec &o, std::vector<TagNameOpRec> *steps) {
+  switch (o.op_) {
+    case TagNameOp::kAddName:
+      steps->push_back(
+          NameStep(TagNameOp::kBind, o.tag_, o.name_, 0, "", o.ver_));
+      steps->push_back(NameStep(TagNameOp::kHomeAdd, o.tag_, o.name_,
+                                o.flags_ & kTnMustExist, "", o.ver_));
+      break;
+    case TagNameOp::kRemoveName:
+      steps->push_back(
+          NameStep(TagNameOp::kUnbind, o.tag_, o.name_, 0, "", o.ver_));
+      steps->push_back(
+          NameStep(TagNameOp::kHomeRemove, o.tag_, o.name_, 0, "", o.ver_));
+      break;
+    default:  // kRename
+      if (o.name2_.empty()) break;
+      steps->push_back(
+          NameStep(TagNameOp::kUnbind, o.tag_, o.name_, 0, "", o.ver_));
+      steps->push_back(NameStep(TagNameOp::kBind, o.tag_, o.name2_,
+                                kTnReplace, "", o.ver_));
+      steps->push_back(NameStep(TagNameOp::kHomeRename, o.tag_, o.name_, 0,
+                                o.name2_, o.ver_));
+      break;
+  }
+}
+
+/**
+ * Log the undo steps RunNameOps is about to send (the first 20, then every
+ * power of two).
+ * @param undo the steps
+ */
+void ReportNameUndos(const std::vector<TagNameOpRec> &undo) {
+  static std::atomic<clio::run::u64> undos{0};
+  for (const TagNameOpRec &u : undo) {
+    const clio::run::u64 nu = undos.fetch_add(1) + 1;
+    if (nu <= 20 || (nu & (nu - 1)) == 0) {
+      HLOG(kWarning, "UpdateTagNames: undo #{} {} of '{}' on tag {}.{} "
+           "(a step lost a race or its container did not answer)", nu,
+           static_cast<clio::run::u32>(u.op_), u.name_, u.tag_.major_,
+           u.tag_.minor_);
+    }
+  }
+}
+
+/**
+ * Turn a caller op's step results into its result, and queue the undo of a
+ * step whose partner lost a race (a kAddName whose name is taken, or whose
+ * tag does not exist; a kRename that took the name from another tag).
+ * @param o the op
+ * @param got every step result
+ * @param first index of the op's first step in `got`
+ * @param res the op's result (kTnOk on entry)
+ * @param undo receives the undo steps
+ */
+void ResolveCallerResult(const TagNameOpRec &o,
+                         const std::vector<TagNameOpRec> &got, size_t first,
+                         TagNameOpRec *res, std::vector<TagNameOpRec> *undo) {
+  if (o.op_ == TagNameOp::kAddName) {
+    const TagNameOpRec &bind = got[first];
+    const TagNameOpRec &home = got[first + 1];
+    if (StepIs(bind, kTnTaken)) {  // the name already names another tag
+      *res = bind;
+      if (StepIs(home, kTnOk)) {
+        undo->push_back(NameStep(TagNameOp::kHomeRemove, o.tag_, o.name_,
+                                 0, "", o.ver_));
+      }
+    } else if (!StepIs(home, kTnOk)) {  // the target does not exist
+      res->op_ = static_cast<TagNameOp>(kTnMissing);
+      undo->push_back(
+          NameStep(TagNameOp::kUnbind, o.tag_, o.name_, 0, "", o.ver_));
+    }
+  } else if (o.op_ == TagNameOp::kRemoveName) {
+    if (!StepIs(got[first], kTnOk) && !StepIs(got[first + 1], kTnOk)) {
+      res->op_ = static_cast<TagNameOp>(kTnMissing);
+    }
+  } else if (got[first + 1].flags_ != 0) {  // rename took the name from a tag
+    const TagId lost(static_cast<clio::run::u32>(got[first + 1].flags_ >> 32),
+                     static_cast<clio::run::u32>(got[first + 1].flags_));
+    undo->push_back(
+        NameStep(TagNameOp::kHomeRemove, lost, o.name2_, 0, "", o.ver_));
+  }
+}
+
+}  // namespace
 
 clio::run::TaskResume Runtime::RunNameOps(std::vector<TagNameOpRec> ops,
                                           std::vector<TagNameOpRec> *results) {
@@ -6930,25 +7211,7 @@ clio::run::TaskResume Runtime::RunNameOps(std::vector<TagNameOpRec> ops,
         continue;
       }
       if (o.tag_.IsNull() || o.name_.empty()) continue;  // unresolved
-      switch (o.op_) {
-        case TagNameOp::kAddName:
-          steps.push_back(NameStep(TagNameOp::kBind, o.tag_, o.name_));
-          steps.push_back(NameStep(TagNameOp::kHomeAdd, o.tag_, o.name_,
-                                   o.flags_ & kTnMustExist));
-          break;
-        case TagNameOp::kRemoveName:
-          steps.push_back(NameStep(TagNameOp::kUnbind, o.tag_, o.name_));
-          steps.push_back(NameStep(TagNameOp::kHomeRemove, o.tag_, o.name_));
-          break;
-        default:  // kRename
-          if (o.name2_.empty()) break;
-          steps.push_back(NameStep(TagNameOp::kUnbind, o.tag_, o.name_));
-          steps.push_back(
-              NameStep(TagNameOp::kBind, o.tag_, o.name2_, kTnReplace));
-          steps.push_back(NameStep(TagNameOp::kHomeRename, o.tag_, o.name_, 0,
-                                   o.name2_));
-          break;
-      }
+      AppendCallerSteps(o, &steps);
     }
     std::vector<TagNameOpRec> got;
     CLIO_CO_AWAIT(SendNameSteps(steps, &got));
@@ -6976,39 +7239,10 @@ clio::run::TaskResume Runtime::RunNameOps(std::vector<TagNameOpRec> ops,
         res.op_ = static_cast<TagNameOp>(kTnUnreached);
         continue;
       }
-      if (o.op_ == TagNameOp::kAddName) {
-        const TagNameOpRec &bind = got[s];
-        const TagNameOpRec &home = got[s + 1];
-        if (StepIs(bind, kTnTaken)) {  // the name already names another tag
-          res = bind;
-          if (StepIs(home, kTnOk)) {
-            undo.push_back(NameStep(TagNameOp::kHomeRemove, o.tag_, o.name_));
-          }
-        } else if (!StepIs(home, kTnOk)) {  // the target does not exist
-          res.op_ = static_cast<TagNameOp>(kTnMissing);
-          undo.push_back(NameStep(TagNameOp::kUnbind, o.tag_, o.name_));
-        }
-      } else if (o.op_ == TagNameOp::kRemoveName) {
-        if (!StepIs(got[s], kTnOk) && !StepIs(got[s + 1], kTnOk)) {
-          res.op_ = static_cast<TagNameOp>(kTnMissing);
-        }
-      } else if (got[s + 1].flags_ != 0) {  // rename took the name from a tag
-        const TagId lost(static_cast<clio::run::u32>(got[s + 1].flags_ >> 32),
-                         static_cast<clio::run::u32>(got[s + 1].flags_));
-        undo.push_back(NameStep(TagNameOp::kHomeRemove, lost, o.name2_));
-      }
+      ResolveCallerResult(o, got, s, &res, &undo);
     }
     if (!undo.empty()) {
-      static std::atomic<clio::run::u64> undos{0};
-      for (const TagNameOpRec &u : undo) {
-        const clio::run::u64 nu = undos.fetch_add(1) + 1;
-        if (nu <= 20 || (nu & (nu - 1)) == 0) {
-          HLOG(kWarning, "UpdateTagNames: undo #{} {} of '{}' on tag {}.{} "
-               "(a step lost a race or its container did not answer)", nu,
-               static_cast<clio::run::u32>(u.op_), u.name_, u.tag_.major_,
-               u.tag_.minor_);
-        }
-      }
+      ReportNameUndos(undo);
       std::vector<TagNameOpRec> ignored;
       CLIO_CO_AWAIT(SendNameSteps(std::move(undo), &ignored));
     }
@@ -7505,24 +7739,28 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
     CLIO_CO_RETURN;
   }
 
+  // A failed WAL sync fails this flush, also when it ends early (#1443).
+  clio::run::u32 wal_rc = 0;
   {
     // The WAL is what makes each change durable: sync it every period. The
     // full snapshot below is compaction -- it costs a pass over every blob,
     // taking each one's write token -- so rebuild it only when the WAL must
     // be truncated, or when a change the WAL does not record is pending and
     // the last snapshot is old enough.
+    // Allocations before the WAL that names them (#1466).
+    CLIO_CO_AWAIT(FlushTargetAllocLogs(wal_rc));
+    {
+      // The fsyncs block: off this worker (its lane keeps running).
+      bool synced = false;
+      CLIO_CO_AWAIT(RunOffWorker([this] { return SyncLogs(); }, synced));
+      if (!synced) wal_rc = kSyncIoRc;
+    }
     clio::run::u64 wal_bytes = 0;
     for (auto &log : blob_txn_logs_) {
-      if (log) {
-        log->Sync();
-        wal_bytes += log->Size();
-      }
+      if (log) wal_bytes += log->Size();
     }
     for (auto &log : tag_txn_logs_) {
-      if (log) {
-        log->Sync();
-        wal_bytes += log->Size();
-      }
+      if (log) wal_bytes += log->Size();
     }
     const clio::run::u64 now_ms = SteadyNowMs();
     const clio::run::u64 last_ms = last_snapshot_ms_.load();
@@ -7552,7 +7790,7 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
     // for one. Only the periodic task may skip it.
     const bool have_wal = !blob_txn_logs_.empty();
     if (have_wal && task->IsPeriodic() && !must_compact && !unlogged_due) {
-      task->return_code_ = 0;
+      task->return_code_ = wal_rc;
       CLIO_CO_RETURN;
     }
     snapshot_dirty_.store(false);  // changes after this point set it again
@@ -7602,46 +7840,17 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
       CLIO_CO_RETURN;
     }
 
-    // Write TagInfo entries (entry_type 5: name + total_size + aliases; see
+    // TagInfo entries (entry_type 5: name + total_size + aliases; see
     // RestoreMetadataFromLog -- carrying aliases_ here is what lets a hard
     // link survive a restart even when the WAL that recorded it has since
-    // been compacted into this snapshot).
-    tag_id_to_info_.for_each([&](const TagId &id, const std::shared_ptr<TagInfo> &info_sp) { const TagInfo &info = *info_sp; (void)info;
-      uint8_t entry_type = 5;
-      uint32_t name_len = static_cast<uint32_t>(info.tag_name_.size());
-      clio::run::u64 total_size = info.total_size_;
-      uint32_t num_aliases = static_cast<uint32_t>(info.aliases_.size());
-      ofs.write(reinterpret_cast<const char *>(&entry_type),
-                sizeof(entry_type));
-      ofs.write(reinterpret_cast<const char *>(&name_len), sizeof(name_len));
-      ofs.write(info.tag_name_.data(), name_len);
-      ofs.write(reinterpret_cast<const char *>(&id), sizeof(id));
-      ofs.write(reinterpret_cast<const char *>(&total_size),
-                sizeof(total_size));
-      ofs.write(reinterpret_cast<const char *>(&num_aliases),
-                sizeof(num_aliases));
-      for (const auto &alias : info.aliases_) {
-        uint32_t alias_len = static_cast<uint32_t>(alias.size());
-        ofs.write(reinterpret_cast<const char *>(&alias_len),
-                  sizeof(alias_len));
-        ofs.write(alias.data(), alias_len);
-      }
-      task->entries_flushed_++;
-    });
-    // Each tag's xattr section (entry_type 7): the WAL records that built
-    // it are truncated once this snapshot is in place.
-    task->entries_flushed_ += WriteTagXattrSnapshot(ofs);
-    // The name bindings this container holds (entry_type 8). A tag's name
-    // list (type 5) lives on its home; the bindings on the names' owners.
-    tag_name_to_id_.for_each([&](const std::string &name, const TagId &id) {
-      const uint8_t entry_type = kSnapNameBindEntry;
-      const uint32_t name_len = static_cast<uint32_t>(name.size());
-      ofs.write(reinterpret_cast<const char *>(&entry_type), sizeof(entry_type));
-      ofs.write(reinterpret_cast<const char *>(&name_len), sizeof(name_len));
-      ofs.write(name.data(), name_len);
-      ofs.write(reinterpret_cast<const char *>(&id), sizeof(id));
-      task->entries_flushed_++;
-    });
+    // been compacted into this snapshot), then each tag's xattr section
+    // (entry_type 7), then the name bindings this container holds
+    // (entry_type 8). All are written outside the maps' locks, yielding.
+    {
+      size_t n = 0;
+      CLIO_CO_AWAIT(WriteTagSnapshot(ofs, n));
+      task->entries_flushed_ += n;
+    }
 
     // Write BlobInfo entries (entry_type 2; see below)
     // Serialize each blob while HOLDING its write token.
@@ -7848,8 +8057,22 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
            "flush wait; their layouts were snapshotted without it",
            stuck_blobs);
     }
+    // The snapshot names blocks too: their allocations first (#1466).
+    {
+      clio::run::u32 alloc_rc = 0;
+      CLIO_CO_AWAIT(FlushTargetAllocLogs(alloc_rc));
+      if (alloc_rc != 0) wal_rc = alloc_rc;
+    }
     ofs.close();
-    if (ofs.fail() || !TransactionLog::DurableReplace(tmp_path, log_path)) {
+    bool replaced = false;
+    if (!ofs.fail()) {
+      CLIO_CO_AWAIT(RunOffWorker(
+          [&tmp_path, &log_path] {
+            return TransactionLog::DurableReplace(tmp_path, log_path);
+          },
+          replaced));
+    }
+    if (!replaced) {
       HLOG(kError, "FlushMetadata: could not write snapshot {}; the previous "
            "snapshot and the WAL stay authoritative", log_path);
       task->return_code_ = 1;
@@ -7858,18 +8081,15 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
 
     // WAL: sync and compact transaction logs after snapshot
     if (!blob_txn_logs_.empty()) {
+      bool synced = false;
+      CLIO_CO_AWAIT(RunOffWorker([this] { return SyncLogs(); }, synced));
+      if (!synced) wal_rc = kSyncIoRc;  // #1443
       clio::run::u64 total_wal_size = 0;
       for (auto &log : blob_txn_logs_) {
-        if (log) {
-          log->Sync();
-          total_wal_size += log->Size();
-        }
+        if (log) total_wal_size += log->Size();
       }
       for (auto &log : tag_txn_logs_) {
-        if (log) {
-          log->Sync();
-          total_wal_size += log->Size();
-        }
+        if (log) total_wal_size += log->Size();
       }
       if (live_skipped > 0) {
         HLOG(kWarning, "FlushMetadata: {} blob(s) were mid-write without "
@@ -7877,19 +8097,26 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
              live_skipped);
       } else if (total_wal_size >
           config_.performance_.transaction_log_capacity_bytes_) {
-        for (auto &log : blob_txn_logs_) {
-          if (log) log->TruncateThrough(snapshot_seq);
-        }
-        for (auto &log : tag_txn_logs_) {
-          if (log) log->TruncateThrough(snapshot_seq);
-        }
+        bool truncated = false;
+        CLIO_CO_AWAIT(RunOffWorker(
+            [this, snapshot_seq] {
+              for (auto &log : blob_txn_logs_) {
+                if (log) log->TruncateThrough(snapshot_seq);
+              }
+              for (auto &log : tag_txn_logs_) {
+                if (log) log->TruncateThrough(snapshot_seq);
+              }
+              return true;
+            },
+            truncated));
+        (void)truncated;
         HLOG(kDebug, "FlushMetadata: Truncated WAL files (was {} bytes)",
              total_wal_size);
       }
     }
 
     last_snapshot_done_ms_.store(SteadyNowMs());
-    task->return_code_ = 0;
+    task->return_code_ = wal_rc;
     const double snapshot_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - snapshot_t0).count();
     // A full snapshot runs every flush_metadata_period_ms and takes every
@@ -7944,12 +8171,7 @@ clio::run::TaskResume Runtime::FlushData(clio::run::shared_ptr<FlushDataTask> &t
         task->return_code_ = kSyncIoRc;
       }
     }
-    for (auto &log : blob_txn_logs_) {
-      if (log) log->Sync();
-    }
-    for (auto &log : tag_txn_logs_) {
-      if (log) log->Sync();
-    }
+    if (!SyncLogs()) task->return_code_ = kSyncIoRc;  // #1443
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -8002,6 +8224,78 @@ void Runtime::LogBlobLayout(const TagId &tag_id, const std::string &blob_name,
   blob_txn_logs_[wid % blob_txn_logs_.size()]->Log(TxnType::kExtendBlob, txn);
 }
 
+std::vector<WalBlockKey> Runtime::WalLayoutKeys(
+    const clio::run::priv::vector<BlobBlock> &blocks) {
+  std::vector<WalBlockKey> keys;
+  keys.reserve(blocks.size());
+  for (const auto &blk : blocks) {
+    WalBlockKey k;
+    k.bdev_major_ = blk.bdev_client_.pool_id_.major_;
+    k.bdev_minor_ = blk.bdev_client_.pool_id_.minor_;
+    k.target_offset_ = blk.target_offset_;
+    k.size_ = blk.size_;
+    keys.push_back(k);
+  }
+  return keys;
+}
+
+size_t Runtime::FirstChangedBlock(const std::vector<WalBlockKey> &before,
+                                  const clio::run::priv::vector<BlobBlock> &after) {
+  const size_t n = std::min(before.size(), after.size());
+  for (size_t i = 0; i < n; ++i) {
+    const WalBlockKey &b = before[i];
+    const BlobBlock &a = after[i];
+    if (b.bdev_major_ != a.bdev_client_.pool_id_.major_ ||
+        b.bdev_minor_ != a.bdev_client_.pool_id_.minor_ ||
+        b.target_offset_ != a.target_offset_ || b.size_ != a.size_) {
+      return i;
+    }
+  }
+  return n;
+}
+
+void Runtime::LogPutLayout(const TagId &tag_id, const std::string &blob_name,
+                           const BlobInfo &blob_info, size_t first,
+                           clio::run::u64 wall_ns) {
+  if (blob_txn_logs_.empty()) return;
+  const clio::run::u32 wid = CLIO_CUR_WORKER->GetWorkerStats().worker_id_;
+  TransactionLog *log = blob_txn_logs_[wid % blob_txn_logs_.size()].get();
+  const auto to_txn_block = [](const BlobBlock &blk) {
+    TxnExtendBlobBlock tb;
+    tb.bdev_major_ = blk.bdev_client_.pool_id_.major_;
+    tb.bdev_minor_ = blk.bdev_client_.pool_id_.minor_;
+    tb.target_query_ = blk.target_query_;
+    tb.target_offset_ = blk.target_offset_;
+    tb.size_ = blk.size_;
+    return tb;
+  };
+  const auto &blocks = blob_info.blocks_;
+  first = std::min(first, blocks.size());
+  if (first == 0 || TailWalDisabled()) {
+    TxnExtendBlob txn;
+    txn.wall_ns_ = wall_ns;
+    txn.tag_major_ = tag_id.major_;
+    txn.tag_minor_ = tag_id.minor_;
+    txn.blob_name_ = blob_name;
+    txn.new_blocks_.reserve(blocks.size());
+    for (const auto &blk : blocks) txn.new_blocks_.push_back(to_txn_block(blk));
+    log->Log(TxnType::kExtendBlob, txn);
+    return;
+  }
+  TxnExtendBlobTail txn;
+  txn.wall_ns_ = wall_ns;
+  txn.tag_major_ = tag_id.major_;
+  txn.tag_minor_ = tag_id.minor_;
+  txn.blob_name_ = blob_name;
+  txn.first_ = static_cast<clio::run::u32>(first);
+  for (size_t i = 0; i < first; ++i) txn.prefix_bytes_ += blocks[i].size_;
+  txn.blocks_.reserve(blocks.size() - first);
+  for (size_t i = first; i < blocks.size(); ++i) {
+    txn.blocks_.push_back(to_txn_block(blocks[i]));
+  }
+  log->Log(TxnType::kExtendBlobTail, txn);
+}
+
 clio::run::TaskResume Runtime::SyncTag(
     clio::run::shared_ptr<SyncTagTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -8012,6 +8306,17 @@ clio::run::TaskResume Runtime::SyncTag(
   task->return_code_ = 0;
   auto *liveness_ipc = CLIO_IPC;
   task->liveness_change_ns_ = liveness_ipc->LastLivenessChangeNs();
+  // The latest peer death as an AGE on this node's clock (liveness_age_ns_),
+  // stamped on every way out: as late as possible, so a death declared
+  // while this sync ran counts and the caller's receive time minus the age
+  // is off only by the reply's transit.
+  struct LivenessAgeStamp {
+    SyncTagTask *t;
+    ~LivenessAgeStamp() {
+      auto *ipc = CLIO_IPC;
+      t->liveness_age_ns_ = ipc->LivenessAgeNs();
+    }
+  } liveness_age_stamp{task.get()};
   if (config_.performance_.fsync_deferred_) {
     task->deferred_ = 1;  // durability is the write-back cache's job
     CLIO_CO_RETURN;
@@ -8032,11 +8337,21 @@ clio::run::TaskResume Runtime::SyncTag(
     task->return_code_ = kSyncIoRc;
     CLIO_CO_RETURN;
   }
-  for (auto &log : blob_txn_logs_) {
-    if (log) log->Sync();
+  // Every target's allocations, then the WAL (#1466): the WAL sync covers
+  // records of other tags too, on devices SyncTagDevices did not touch.
+  {
+    clio::run::u32 alloc_rc = 0;
+    CLIO_CO_AWAIT(FlushTargetAllocLogs(alloc_rc));
+    if (alloc_rc != 0) {
+      task->return_code_ = kSyncIoRc;
+      CLIO_CO_RETURN;
+    }
   }
-  for (auto &log : tag_txn_logs_) {
-    if (log) log->Sync();
+  if (!SyncLogs()) {
+    // The bytes are on media but the records locating them may not be:
+    // the fsync is not durable (#1443).
+    task->return_code_ = kSyncIoRc;
+    CLIO_CO_RETURN;
   }
   HLOG(kDebug, "SyncTag {}.{}: {} blob(s) indexed, {} device(s) synced",
        tag.major_, tag.minor_, names.size(), task->bdevs_synced_);
@@ -8069,6 +8384,62 @@ clio::run::TaskResume Runtime::ListLocalBlobs(
          task->blob_regex_.str(), e.what());
     task->return_code_ = 1;
   }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+/**
+ * Read-only per-blob placement and access snapshot (Method::kListBlobStats).
+ *
+ * The slice filter hashes the composite blob key, the same partition the
+ * data reorganizer's replicas used before this verb existed, so a set of
+ * `num_shards_` callers still covers the blob space disjointly. Blobs with no
+ * blocks, or with both access timestamps still zero, are skipped: the first
+ * is nothing to move, the second has not been stamped yet (#792).
+ * @param task Output vectors are filled one entry per matching blob
+ */
+clio::run::TaskResume Runtime::ListBlobStats(
+    clio::run::shared_ptr<ListBlobStatsTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  task->tag_ids_.clear();
+  task->tag_names_.clear();
+  task->blob_names_.clear();
+  task->scores_.clear();
+  task->last_modified_.clear();
+  task->last_read_.clear();
+  task->access_counts_.clear();
+  task->sizes_.clear();
+  task->return_code_ = 0;
+  const clio::run::u32 num_shards = std::max(1u, task->num_shards_);
+  const clio::run::u32 shard_id = task->shard_id_;
+  std::hash<std::string> hasher;
+  tag_blob_name_to_info_.for_each(
+      [&](const std::string &key, const std::shared_ptr<BlobInfo> &info_sp) {
+        const BlobInfo &info = *info_sp;
+        if (info.blocks_.empty()) return;
+        if (info.last_modified_ == 0 && info.last_read_ == 0) return;
+        if (num_shards > 1 && (hasher(key) % num_shards) != shard_id) return;
+        TagId tag_id;
+        std::string blob_name;
+        if (!SplitBlobKey(key, &tag_id, &blob_name)) return;
+        // Missing tags (deleted mid-round) leave the name empty: the stat is
+        // still true, only the name is unknown.
+        std::string tag_name;
+        if (tag_id_to_info_.contains(tag_id)) {
+          std::shared_ptr<TagInfo> ti = tag_id_to_info_.get(tag_id);
+          if (ti) tag_name = ti->tag_name_.str();
+        }
+        task->tag_ids_.push_back(
+            (static_cast<clio::run::u64>(tag_id.major_) << 32) | tag_id.minor_);
+        task->tag_names_.push_back(std::move(tag_name));
+        task->blob_names_.push_back(std::move(blob_name));
+        task->scores_.push_back(info.score_);
+        task->last_modified_.push_back(info.last_modified_);
+        task->last_read_.push_back(info.last_read_);
+        task->access_counts_.push_back(info.access_count_);
+        task->sizes_.push_back(info.GetTotalSize());
+      },
+      ctp::priv::ForEachLock::kShared);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -8116,6 +8487,68 @@ clio::run::TaskResume Runtime::SyncTagDevices(
     CLIO_CO_AWAIT(f);
     if (f->GetReturnCode() != 0) rc = 1;
     ++synced;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::RunOffWorker(std::function<bool()> fn,
+                                            bool &ok) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  {
+    // Shared with the thread, which may outlive nothing: it is joined below.
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    auto result = std::make_shared<bool>(false);
+    std::thread th([fn = std::move(fn), done, result] {
+      *result = fn();
+      done->store(true, std::memory_order_release);
+    });
+    while (!done->load(std::memory_order_acquire)) {
+      CLIO_CO_AWAIT(clio::run::yield(kOffWorkerPollUs));
+    }
+    th.join();
+    ok = *result;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::FlushTargetAllocLogs(clio::run::u32 &rc) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  rc = 0;
+  std::vector<std::pair<clio::run::PoolId, clio::run::PoolQuery>> devices;
+  {
+    clio::run::ScopedCoRwReadLock read_lock(target_lock_);
+    auto *pool_manager = CLIO_POOL_MANAGER;
+    for (const auto &t : target_list_) {
+      if (t.persistence_level_ ==
+          clio::run::bdev::PersistenceLevel::kVolatile) {
+        continue;
+      }
+      const clio::run::PoolId pid = t.bdev_client_.pool_id_;
+      const clio::run::PoolInfo *info =
+          pool_manager ? pool_manager->GetPoolInfo(pid) : nullptr;
+      // Method ids differ between bdev modules: only a pool known to be the
+      // plain bdev module gets bdev's FlushAllocLog.
+      if (info == nullptr || info->chimod_name_ != "clio_bdev") continue;
+      devices.emplace_back(pid, t.target_query_);
+    }
+  }
+  std::vector<clio::run::Future<clio::run::bdev::FlushAllocLogTask>> futs;
+  futs.reserve(devices.size());
+  for (const auto &d : devices) {
+    clio::run::bdev::Client bdev(d.first);
+    futs.push_back(bdev.AsyncFlushAllocLog(d.second));
+  }
+  for (auto &f : futs) {
+    CLIO_CO_AWAIT(f);
+    if (f->GetReturnCode() != 0) rc = kSyncIoRc;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -8321,6 +8754,9 @@ void Runtime::RestoreMetadataFromLog() {
       blob_info.compress_preset_ = compress_preset;
       blob_info.trace_key_ = trace_key;
       blob_info.droppable_ = droppable;
+      if (droppable != 0) {
+        droppable_gen_.fetch_add(1, std::memory_order_relaxed);
+      }
       if (has_transform_flags) {
         blob_info.transform_flags_ = transform_flags;
       } else if (compress_lib != 0) {
@@ -8524,6 +8960,14 @@ void Runtime::RestoreMetadataFromLog() {
       if (!ifs.good()) break;
       tag_name_to_id_.insert_or_assign(name, tag_id);
 
+    } else if (entry_type == kSnapNameVersionEntry) {
+      std::string name;
+      if (!read_str(name, "name version length")) break;
+      clio::run::u64 ver = 0;
+      read_raw(reinterpret_cast<char *>(&ver), sizeof(ver));
+      if (!ifs.good()) break;
+      RestoreNameVersion(name, ver);
+
     } else {
       corrupt("entry type", entry_type);
       stop = true;
@@ -8556,6 +9000,69 @@ void Runtime::LogRestoreLoss(const char *what) {
   restore_lost_bytes_ = 0;
 }
 
+/**
+ * Apply one WAL record during replay.
+ * @param rec the record
+ * @param max_minor highest tag minor seen so far (raised by tag records)
+ * @param tags_replayed count of tag records applied
+ * @param blobs_replayed count of blob records applied
+ */
+void Runtime::ApplyWalRecord(const WalRecord &rec, clio::run::u32 &max_minor,
+                             clio::run::u32 &tags_replayed,
+                             clio::run::u32 &blobs_replayed) {
+  switch (rec.type_) {
+    case TxnType::kCreateTag:
+      ApplyWalCreateTag(rec.payload_, max_minor, tags_replayed);
+      break;
+    case TxnType::kDelTag:
+      ApplyWalDelTag(rec.payload_, tags_replayed);
+      break;
+    case TxnType::kSetTagIdentity:
+      ApplyWalSetTagIdentity(rec.payload_, tags_replayed);
+      break;
+    case TxnType::kBindName:
+    case TxnType::kUnbindName:
+      ApplyWalBindName(rec.payload_, rec.type_ == TxnType::kUnbindName);
+      ++tags_replayed;
+      break;
+    case TxnType::kNameVersion:
+      ApplyWalNameVersion(rec.payload_);
+      break;
+    case TxnType::kSetTagXattr:
+      ApplyWalTagXattr(rec.payload_, false);
+      break;
+    case TxnType::kDelTagXattr:
+      ApplyWalTagXattr(rec.payload_, true);
+      break;
+    case TxnType::kCreateNewBlob:
+      ApplyWalCreateNewBlob(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kExtendBlob:
+      ApplyWalExtendBlob(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kExtendBlobTail:
+      ApplyWalExtendBlobTail(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kExtendReplica:
+      ApplyWalExtendReplica(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kClearBlob:
+      ApplyWalClearBlob(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kSetBlobTransform:
+      ApplyWalSetBlobTransform(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kSetBlobDroppable:
+      ApplyWalSetBlobDroppable(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kDelBlob:
+      ApplyWalDelBlob(rec.payload_, blobs_replayed);
+      break;
+    default:
+      break;
+  }
+}
+
 void Runtime::ReplayTransactionLogs() {
   restore_lost_blobs_ = 0;
   restore_lost_bytes_ = 0;
@@ -8579,21 +9086,30 @@ void Runtime::ReplayTransactionLogs() {
   // the merged list by seq recovers the actual order the records were
   // written in, independent of which shard each one landed in.
   std::vector<WalRecord> all;
+  std::vector<std::string> shard_paths;  // index = WalRecord::shard_
   for (size_t i = 0;; ++i) {
     std::string p = log_path + ".tag." + std::to_string(i);
     if (!std::filesystem::exists(p)) break;
     TransactionLog loader;
     loader.Open(p, 0);
-    for (auto &rec : loader.Load()) all.push_back(std::move(rec));
+    for (auto &rec : loader.Load()) {
+      rec.shard_ = static_cast<int>(shard_paths.size());
+      all.push_back(std::move(rec));
+    }
     loader.Close();
+    shard_paths.push_back(p);
   }
   for (size_t i = 0;; ++i) {
     std::string p = log_path + ".blob." + std::to_string(i);
     if (!std::filesystem::exists(p)) break;
     TransactionLog loader;
     loader.Open(p, 0);
-    for (auto &rec : loader.Load()) all.push_back(std::move(rec));
+    for (auto &rec : loader.Load()) {
+      rec.shard_ = static_cast<int>(shard_paths.size());
+      all.push_back(std::move(rec));
+    }
     loader.Close();
+    shard_paths.push_back(p);
   }
   std::stable_sort(all.begin(), all.end(),
                    [](const WalRecord &a, const WalRecord &b) {
@@ -8605,52 +9121,38 @@ void Runtime::ReplayTransactionLogs() {
   clio::run::u32 max_minor = next_tag_id_minor_.load();
   clio::run::u64 max_seq = 0;
 
+  // Load ends each shard at its first record that does not decode. A record
+  // that decodes but fails to apply ends its shard the same way: applying the
+  // shard's later records without it could build a state that never existed
+  // (a delete without its create). Other shards replay on (#1616).
+  std::vector<clio::run::u64> skipped(shard_paths.size(), 0);
+  std::vector<bool> stopped(shard_paths.size(), false);
   for (const WalRecord &rec : all) {
     if (rec.seq_ > max_seq) max_seq = rec.seq_;
-    switch (rec.type_) {
-      case TxnType::kCreateTag:
-        ApplyWalCreateTag(rec.payload_, max_minor, tags_replayed);
-        break;
-      case TxnType::kDelTag:
-        ApplyWalDelTag(rec.payload_, tags_replayed);
-        break;
-      case TxnType::kSetTagIdentity:
-        ApplyWalSetTagIdentity(rec.payload_, tags_replayed);
-        break;
-      case TxnType::kBindName:
-      case TxnType::kUnbindName:
-        ApplyWalBindName(rec.payload_, rec.type_ == TxnType::kUnbindName);
-        ++tags_replayed;
-        break;
-      case TxnType::kSetTagXattr:
-        ApplyWalTagXattr(rec.payload_, false);
-        break;
-      case TxnType::kDelTagXattr:
-        ApplyWalTagXattr(rec.payload_, true);
-        break;
-      case TxnType::kCreateNewBlob:
-        ApplyWalCreateNewBlob(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kExtendBlob:
-        ApplyWalExtendBlob(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kExtendReplica:
-        ApplyWalExtendReplica(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kClearBlob:
-        ApplyWalClearBlob(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kSetBlobTransform:
-        ApplyWalSetBlobTransform(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kSetBlobDroppable:
-        ApplyWalSetBlobDroppable(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kDelBlob:
-        ApplyWalDelBlob(rec.payload_, blobs_replayed);
-        break;
-      default:
-        break;
+    const bool has_shard =
+        rec.shard_ >= 0 && static_cast<size_t>(rec.shard_) < stopped.size();
+    if (has_shard && stopped[rec.shard_]) {
+      ++skipped[rec.shard_];
+      continue;
+    }
+    try {
+      ApplyWalRecord(rec, max_minor, tags_replayed, blobs_replayed);
+    } catch (const std::exception &e) {
+      HLOG(kError,
+           "CTE WAL replay: {}: record seq {} type {} failed to apply ({}); "
+           "this shard ends here",
+           has_shard ? shard_paths[rec.shard_] : std::string("?"), rec.seq_,
+           static_cast<int>(rec.type_), e.what());
+      if (has_shard) {
+        stopped[rec.shard_] = true;
+        ++skipped[rec.shard_];
+      }
+    }
+  }
+  for (size_t i = 0; i < shard_paths.size(); ++i) {
+    if (stopped[i]) {
+      HLOG(kError, "CTE WAL replay: {}: {} records from the failed one on "
+           "not applied", shard_paths[i], skipped[i]);
     }
   }
 
@@ -8811,6 +9313,11 @@ void Runtime::ApplyWalSetTagIdentity(const std::vector<char> &payload,
   tags_replayed++;
 }
 
+void Runtime::ApplyWalNameVersion(const std::vector<char> &payload) {
+  auto txn = TransactionLog::DeserializeNameVersion(payload);
+  RestoreNameVersion(txn.name_, txn.ver_);
+}
+
 void Runtime::ApplyWalBindName(const std::vector<char> &payload, bool unbind) {
   auto txn = TransactionLog::DeserializeCreateTag(payload);
   const TagId tag_id{txn.tag_major_, txn.tag_minor_};
@@ -8949,6 +9456,76 @@ void Runtime::ApplyWalExtendBlob(const std::vector<char> &payload,
   blobs_replayed++;
 }
 
+void Runtime::ApplyWalExtendBlobTail(const std::vector<char> &payload,
+                                     clio::run::u32 &blobs_replayed) {
+  auto txn = TransactionLog::DeserializeExtendBlobTail(payload);
+  TagId tag_id{txn.tag_major_, txn.tag_minor_};
+  std::string composite_key = std::to_string(tag_id.major_) + "." +
+                              std::to_string(tag_id.minor_) + "." +
+                              txn.blob_name_;
+  std::shared_ptr<BlobInfo> blob_info_ptr =
+      tag_blob_name_to_info_.get(composite_key);
+  if (!blob_info_ptr) {
+    // Same as kExtendBlob: replay never depends on which record of a blob
+    // the merge applied first.
+    BlobInfo fresh;
+    fresh.blob_name_ = txn.blob_name_;
+    tag_blob_name_to_info_.insert_or_assign(
+        composite_key, std::make_shared<BlobInfo>(fresh));
+    BlobIndexAdd(composite_key);
+    blob_info_ptr = tag_blob_name_to_info_.get(composite_key);
+  }
+  if (!blob_info_ptr) {
+    blobs_replayed++;
+    return;
+  }
+  auto &blocks = blob_info_ptr->blocks_;
+  clio::run::u64 lost_bytes = 0;
+  if (blocks.size() < txn.first_) {
+    // The prefix this record keeps is not all here: a volatile block before
+    // it was dropped (kExtendBlob kept the prefix up to it), so nothing past
+    // what survived can keep its offset (#1163). A later full or tail record
+    // that starts at or before blocks.size() recomputes this.
+    clio::run::u64 kept = 0;
+    for (const auto &b : blocks) kept += b.size_;
+    lost_bytes = txn.prefix_bytes_ > kept ? txn.prefix_bytes_ - kept : 0;
+    for (const auto &tb : txn.blocks_) lost_bytes += tb.size_;
+  } else {
+    // Positional: keep [0, first_), replace the rest. Idempotent, so a
+    // snapshot that already holds this layout replays it unchanged.
+    while (blocks.size() > txn.first_) blocks.pop_back();
+    for (const auto &tb : txn.blocks_) {
+      clio::run::PoolId bdev_pool_id(tb.bdev_major_, tb.bdev_minor_);
+      bool is_volatile = false;
+      {
+        clio::run::ScopedCoRwReadLock read_lock(target_lock_);
+        TargetInfo *tinfo = registered_targets_.find(bdev_pool_id);
+        is_volatile = tinfo != nullptr &&
+                      tinfo->persistence_level_ ==
+                          clio::run::bdev::PersistenceLevel::kVolatile;
+      }
+      if (is_volatile || lost_bytes != 0) {
+        lost_bytes += tb.size_;
+        continue;
+      }
+      clio::run::bdev::Client bdev_client(bdev_pool_id);
+      blocks.push_back(BlobBlock(bdev_client, tb.target_query_,
+                                 tb.target_offset_, tb.size_));
+    }
+  }
+  blob_info_ptr->RecomputeTotalSize();
+  blob_info_ptr->SetRestoreLoss(lost_bytes);
+  blob_info_ptr->last_modified_ = std::max(blob_info_ptr->last_modified_,
+                                           WallToSteadyNs(txn.wall_ns_));
+  if (lost_bytes != 0) {
+    NoteRestoreLoss(lost_bytes);
+    HLOG(kDebug, "WAL replay: blob {} lost {} byte(s) after offset {} "
+         "(tail record from block {})", composite_key, lost_bytes,
+         blob_info_ptr->GetTotalSize(), txn.first_);
+  }
+  blobs_replayed++;
+}
+
 void Runtime::ApplyWalExtendReplica(const std::vector<char> &payload,
                                     clio::run::u32 &blobs_replayed) {
   // issue #886: full replacement of ONE replica's layout, same
@@ -9072,6 +9649,9 @@ void Runtime::ApplyWalSetBlobDroppable(const std::vector<char> &payload,
   }
   if (blob_info_ptr) {
     blob_info_ptr->droppable_ = txn.droppable_;
+    if (txn.droppable_ != 0) {
+      droppable_gen_.fetch_add(1, std::memory_order_relaxed);
+    }
     blobs_replayed++;
   }
 }
@@ -9494,14 +10074,14 @@ clio::run::TaskResume Runtime::PlaceBlobBytesOnce(
     BlobInfo &blob_info, clio::run::u32 put_flags, clio::run::u64 offset,
     clio::run::u64 size, float blob_score, int min_persistence_level,
     clio::run::u64 preallocate, clio::run::u32 &error_code,
-    clio::run::u64 &shortfall) {
+    clio::run::u64 &shortfall, const BlobWalKey *wal_key) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
   if (put_flags & kCtePutReplace) {
     CLIO_CO_AWAIT(ResizeBlob(blob_info, offset + size, blob_score, error_code,
-                             min_persistence_level, &shortfall));
+                             min_persistence_level, &shortfall, wal_key));
   } else if (offset + size > blob_info.GetTotalSize()) {
     // LEVEL COLLAPSE. ExtendBlob's first statement is exactly this comparison,
     // returning untouched when the write fits inside the current size -- but
@@ -9518,10 +10098,33 @@ clio::run::TaskResume Runtime::PlaceBlobBytesOnce(
   CLIO_TASK_BODY_END
 }
 
+bool Runtime::MakeRoomWorthScanning(clio::run::u64 gen) {
+  if (no_droppable_gen_.load(std::memory_order_relaxed) == gen) {
+    const clio::run::u64 since =
+        SteadyNowNs() - no_droppable_ns_.load(std::memory_order_relaxed);
+    if (since < kMakeRoomRecheckNs) {
+      return false;  // nothing new is droppable; the scan would free nothing
+    }
+  }
+  bool idle = false;
+  return make_room_busy_.compare_exchange_strong(idle, true);
+}
+
+void Runtime::NoteMakeRoomResult(clio::run::u64 gen, clio::run::u64 reclaimed) {
+  if (reclaimed == 0) {
+    no_droppable_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
+    no_droppable_gen_.store(gen, std::memory_order_relaxed);
+  } else {
+    no_droppable_gen_.store(0, std::memory_order_relaxed);
+  }
+  make_room_busy_.store(false, std::memory_order_release);
+}
+
 clio::run::TaskResume Runtime::PlaceBlobBytes(
     BlobInfo &blob_info, clio::run::u32 put_flags, clio::run::u64 offset,
     clio::run::u64 size, float blob_score, int min_persistence_level,
-    clio::run::u64 preallocate, clio::run::u32 &error_code) {
+    clio::run::u64 preallocate, clio::run::u32 &error_code,
+    const BlobWalKey *wal_key) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
@@ -9530,7 +10133,8 @@ clio::run::TaskResume Runtime::PlaceBlobBytes(
   error_code = 0;
   CLIO_CO_AWAIT(PlaceBlobBytesOnce(blob_info, put_flags, offset, size,
                                    blob_score, min_persistence_level,
-                                   preallocate, error_code, shortfall));
+                                   preallocate, error_code, shortfall,
+                                   wal_key));
 
   // Placement failed. Make room and try once more, by reclaiming EXPENDABLE
   // bytes and only those: CTE core also stores blobs that ARE the data, and
@@ -9548,7 +10152,7 @@ clio::run::TaskResume Runtime::PlaceBlobBytes(
   // with no make-room path whatsoever: once its tiers filled, every later
   // flush failed with rc 13 and nothing in the CTE would ever reclaim a byte,
   // because there is no other capacity-driven eviction trigger anywhere --
-  // FlushData is periodic and DynamicReorganize does not reduce footprint.
+  // FlushData is periodic and a reorganization does not reduce footprint.
   //
   // One retry. Either eviction freed enough or it did not, and looping turns a
   // full tier into a treadmill.
@@ -9563,11 +10167,19 @@ clio::run::TaskResume Runtime::PlaceBlobBytes(
   // gated to droppable puts and fired rarely; now that any capacity failure
   // can reach it, a full tier would otherwise turn every subsequent put into
   // an all-to-all.
+  //
+  // GATED (#1459): skip the scan while nothing has become droppable since the
+  // last one freed nothing, and never stack scans -- one runs per container.
+  const clio::run::u64 gen = droppable_gen_.load(std::memory_order_relaxed);
+  if (!MakeRoomWorthScanning(gen)) {
+    CLIO_CO_RETURN;  // keep the original error_code
+  }
   auto evict = client_.AsyncEvict(kCteEvictAnyTier, shortfall,
                                   clio::run::PoolQuery::Local(),
                                   /*droppable_only=*/1);
   CLIO_CO_AWAIT(evict);
   const clio::run::u64 reclaimed = evict->bytes_evicted_;
+  NoteMakeRoomResult(gen, reclaimed);
   if (reclaimed == 0) {
     CLIO_CO_RETURN;  // nothing expendable; keep the original error_code
   }
@@ -9584,7 +10196,8 @@ clio::run::TaskResume Runtime::PlaceBlobBytes(
   shortfall = 0;
   CLIO_CO_AWAIT(PlaceBlobBytesOnce(blob_info, put_flags, offset, size,
                                    blob_score, min_persistence_level,
-                                   preallocate, error_code, shortfall));
+                                   preallocate, error_code, shortfall,
+                                   wal_key));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -9823,8 +10436,6 @@ clio::run::TaskResume Runtime::ExtendBlob(BlobInfo &blob_info, clio::run::u64 of
             return true;
           }),
       ordered_targets.end());
-  HLOG(kDebug, "ExtendBlob: {} candidate target(s) after TTL health filter",
-       ordered_targets.size());
 
   if (ordered_targets.empty()) {
     // Say WHY nothing qualified (rate-limited): every registered target with
@@ -10125,7 +10736,9 @@ clio::run::TaskResume Runtime::RollbackFailedPut(BlobInfo &blob_info,
     CLIO_CO_RETURN;
   }
   clio::run::u32 shrink_rc = 0;
-  CLIO_CO_AWAIT(ResizeBlob(blob_info, old_size, blob_score, shrink_rc));
+  const BlobWalKey wal_key{tag_id, &blob_name};
+  CLIO_CO_AWAIT(ResizeBlob(blob_info, old_size, blob_score, shrink_rc, 0,
+                           nullptr, &wal_key));
   if (shrink_rc != 0) {
     HLOG(kError,
          "PutBlob rollback: could not shrink blob '{}' from {} to {} bytes "
@@ -10310,10 +10923,18 @@ void Runtime::LogReplicaLayout(const TagId &tag_id,
                                                    txn);
 }
 
+bool Runtime::IsDurablePool(const clio::run::PoolId &pool_id) {
+  clio::run::ScopedCoRwReadLock read_lock(target_lock_);
+  TargetInfo *tinfo = registered_targets_.find(pool_id);
+  return tinfo != nullptr && tinfo->persistence_level_ !=
+                                 clio::run::bdev::PersistenceLevel::kVolatile;
+}
+
 clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 new_size,
                                     float blob_score, clio::run::u32 &error_code,
                                     int min_persistence_level,
-                                    clio::run::u64 *shortfall) {
+                                    clio::run::u64 *shortfall,
+                                    const BlobWalKey *wal_key) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
@@ -10374,6 +10995,7 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
 
   std::vector<BlobBlock> keep;
   std::vector<BlobBlock> drop;
+  bool trimmed = false;  // the last kept block was cut short
   clio::run::u64 block_start = 0;
   for (size_t i = 0; i < blob_info.blocks_.size(); ++i) {
     BlobBlock blk = blob_info.blocks_[i];
@@ -10382,6 +11004,7 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
       drop.push_back(blk);  // entirely beyond the new end
     } else if (block_end > new_size) {
       blk.size_ = new_size - block_start;  // boundary block: trim
+      trimmed = true;
       keep.push_back(blk);
     } else {
       keep.push_back(blk);
@@ -10401,6 +11024,18 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
   // so the O(1) size cache is precisely new_size.
   blob_info.total_size_cache_ = new_size;
   blob_info.NoteTruncated(new_size);  // lost bytes past the cut are discarded
+  // #1513: the kept layout reaches the WAL before the dropped blocks are
+  // freed. A free is durable at once in the bdev's allocator log; were the
+  // caller's record (logged after this returns) lost to a kill, replay would
+  // restore the old layout over extents another blob has since been given.
+  // Only the tail changed (#1488): the blocks before the cut are as logged.
+  if (wal_key != nullptr && !drop.empty()) {
+    LogPutLayout(wal_key->tag_id_, *wal_key->blob_name_, blob_info,
+                 trimmed ? keep.size() - 1 : keep.size(), GetWallTimeNs());
+  }
+  const bool kill_hook = !drop.empty() &&
+                         KillAfterFreeArmed(blob_info.blob_name_.str()) &&
+                         HasDurableBlock(drop);
 
   // Free the dropped blocks, grouped by pool, and credit remaining_space_
   // (mirrors FreeAllBlobBlocks).
@@ -10451,6 +11086,7 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
       }
     }
   }
+  if (kill_hook) KillAfterFree(blob_info.blob_name_.str());
   error_code = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -10494,9 +11130,6 @@ clio::run::TaskResume Runtime::ModifyExistingData(
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
-  HLOG(kDebug,
-       "ModifyExistingData: blocks={}, data_size={}, data_offset_in_blob={}",
-       blocks.size(), data_size, data_offset_in_blob);
 
   static thread_local size_t mod_count = 0;
   static thread_local double t_setup_ms = 0, t_vec_alloc_ms = 0;
@@ -10883,19 +11516,6 @@ clio::run::TaskResume Runtime::AllocateFromTarget(
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
-  // NOTE: .c_str(), not .data(). The logger formats a char* as a
-  // null-terminated C string (operator<< -> strlen), but priv::string::data()
-  // returns the raw buffer WITHOUT a guaranteed terminator — only c_str()
-  // writes ptr[size_] = '\0'. Passing .data() here caused strlen to run off
-  // the end of the heap buffer, an AddressSanitizer heap-buffer-overflow on
-  // the hot PutBlob path (core_runtime.cc via ExtendBlob/AllocateFromTarget).
-  HLOG(kDebug,
-       "AllocateFromTarget: ENTER - target_name={}, "
-       "bdev_client_.pool_id_=({},{}), size={}, remaining_space={}",
-       target_info.target_name_.c_str(),
-       target_info.bdev_client_.pool_id_.major_,
-       target_info.bdev_client_.pool_id_.minor_, size,
-       target_info.remaining_space_);
 
   // Check if target has sufficient space
   if (target_info.remaining_space_ < size) {
@@ -11130,89 +11750,6 @@ clio::run::TaskResume Runtime::FreeAllBlobBlocks(BlobInfo &blob_info,
   CLIO_TASK_BODY_END
 }
 
-void Runtime::LogTelemetry(CteOp op, size_t off, size_t size,
-                           const TagId &tag_id, const Timestamp &mod_time,
-                           const Timestamp &read_time) {
-  // Increment atomic counter and get current logical time
-  std::uint64_t logical_time = telemetry_counter_.fetch_add(1) + 1;
-
-  // Create telemetry entry with logical time and enqueue it
-  CteTelemetry telemetry_entry(op, off, size, tag_id, mod_time, read_time,
-                               logical_time);
-
-  // Circular queue automatically overwrites oldest entries when full
-  telemetry_log_->Push(telemetry_entry);
-}
-
-size_t Runtime::GetTelemetryQueueSize() { return telemetry_log_->Size(); }
-
-size_t Runtime::GetTelemetryEntries(std::vector<CteTelemetry> &entries,
-                                    size_t max_entries) {
-  entries.clear();
-  size_t queue_size = telemetry_log_->Size();
-  size_t entries_to_read = std::min(max_entries, queue_size);
-
-  entries.reserve(entries_to_read);
-
-  // Read entries by popping and re-pushing them (since peek may not be
-  // available)
-  std::vector<CteTelemetry> temp_entries;
-  temp_entries.reserve(entries_to_read);
-
-  // Pop entries temporarily
-  for (size_t i = 0; i < entries_to_read; ++i) {
-    CteTelemetry entry;
-    bool success = telemetry_log_->Pop(entry);
-    if (success) {
-      temp_entries.push_back(entry);
-    } else {
-      break;  // Queue is empty
-    }
-  }
-
-  // Re-push entries back to queue (in reverse order to maintain order)
-  for (auto it = temp_entries.rbegin(); it != temp_entries.rend(); ++it) {
-    telemetry_log_->Push(*it);
-  }
-
-  // Copy to output vector
-  entries = temp_entries;
-  return entries.size();
-}
-
-clio::run::TaskResume Runtime::PollTelemetryLog(
-    clio::run::shared_ptr<PollTelemetryLogTask> &task) {
-  CLIO_TASK_BODY_BEGIN
-  try {
-    std::uint64_t minimum_logical_time = task->minimum_logical_time_;
-
-    // Get telemetry entries with logical time filtering
-    std::vector<CteTelemetry> all_entries;
-    size_t retrieved_count = GetTelemetryEntries(all_entries, 1000);
-    (void)retrieved_count;
-
-    // Filter entries by minimum logical time
-    task->entries_.clear();
-    std::uint64_t max_logical_time = minimum_logical_time;
-
-    for (const auto &entry : all_entries) {
-      if (entry.logical_time_ >= minimum_logical_time) {
-        task->entries_.push_back(entry);
-        max_logical_time = std::max(max_logical_time, entry.logical_time_);
-      }
-    }
-
-    task->last_logical_time_ = max_logical_time;
-    task->return_code_ = 0;
-
-  } catch (const std::exception &e) {
-    task->return_code_ = 1;
-    task->last_logical_time_ = 0;
-  }
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
-
 clio::run::TaskResume Runtime::GetBlobScore(clio::run::shared_ptr<GetBlobScoreTask> &task) {
   CLIO_TASK_BODY_BEGIN
   try {
@@ -11237,14 +11774,10 @@ clio::run::TaskResume Runtime::GetBlobScore(clio::run::shared_ptr<GetBlobScoreTa
     // Step 2: Return the blob score
     task->score_ = blob_info_ptr->score_;
 
-    // Step 3: Update timestamps and log telemetry
     auto now = GetCurrentTimeNs();
     blob_info_ptr->last_read_ = now;
 
-    // No specific telemetry enum for GetBlobScore, using GetBlob as closest
     // match
-    LogTelemetry(CteOp::kGetBlob, 0, 0, tag_id, blob_info_ptr->last_modified_,
-                 now);
 
     // Success
     task->return_code_ = 0;
@@ -11438,14 +11971,10 @@ clio::run::TaskResume Runtime::GetBlobSize(clio::run::shared_ptr<GetBlobSizeTask
           blob_info_ptr->LogicalSize() - blob_info_ptr->GetTotalSize();
     }
 
-    // Step 3: Update timestamps and log telemetry
     auto now = GetCurrentTimeNs();
     blob_info_ptr->last_read_ = now;
 
-    // No specific telemetry enum for GetBlobSize, using GetBlob as closest
     // match
-    LogTelemetry(CteOp::kGetBlob, 0, 0, tag_id, blob_info_ptr->last_modified_,
-                 now);
 
     // Success
     task->return_code_ = 0;
@@ -11547,10 +12076,6 @@ clio::run::TaskResume Runtime::GetContainedBlobs(
     // Success
     task->return_code_ = 0;
 
-    // Log telemetry for this operation
-    LogTelemetry(CteOp::kGetOrCreateTag, task->blob_names_.size(), 0, tag_id,
-                 GetCurrentTimeNs(),
-                 GetCurrentTimeNs());
 
     HLOG(kDebug, "GetContainedBlobs successful: tag_id={},{}, found {} blobs",
          tag_id.major_, tag_id.minor_, task->blob_names_.size());

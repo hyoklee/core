@@ -14,6 +14,7 @@ nodes clobber each other.
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import threading
@@ -138,8 +139,33 @@ class Cluster:
                extra_env=None, replicate_period_ms=0, fsync_mode=None,
                ram_mb=512, fast_mb=2048, organizer='frecency',
                organizer_period_ms=2000, neighborhood=1, ssd_mb=4096,
-               ssd_root=None, hdd_root=None, cache='write_back'):
+               ssd_root=None, hdd_root=None, cache='write_back',
+               fs_backend='filesystem', replication='remote',
+               runtime='separate'):
     self.hosts = list(hosts)
+    # 'separate' (default): a clio_run daemon per node, the FUSE daemon its
+    # client over SHM. 'embedded': no clio_run; the FUSE daemon starts the
+    # runtime in-process (CLIO_WITH_RUNTIME=1), composing the pools from the
+    # same server config. Other clients on the node (agents, cte_search)
+    # attach to it as before. An embedded runtime always starts fresh, so
+    # restart/recovery tests do not apply to it.
+    self.runtime = runtime
+    # 'remote' (default): the replication chimod sits over the core chain
+    # (a local persistent replica plus one copy on the next node), so data
+    # survives a node loss. 'none': no replication chimod at all, one copy
+    # of every byte -- the configuration DAOS runs as oclass SX, rd_fac:0,
+    # used for like-for-like benchmark comparisons. Node-loss tests (the
+    # fault group) need 'remote'.
+    self.replication = replication
+    # The namespace the mount serves: 'filesystem' (the filesystem module's
+    # pools, the default), 'single_fs' (one node: the namespace lives in
+    # the FUSE daemon over the core chain; no stream pool, no replication)
+    # or 'hash' (the hash_fs module in the filesystem module's place, served
+    # by the low-level FUSE backend; no shared memory).
+    self.fs_backend = fs_backend
+    # single_fs: the pool the daemon's namespace stores into (the chain
+    # top; set by write_config).
+    self.single_fs_core_pool = '512.0'
     # Policy cache over the volatile and persistent cores: 'write_back'
     # (default, as in clio_default.yaml) or 'write_thru'.
     self.cache = cache
@@ -191,6 +217,13 @@ class Cluster:
     self.hostfile = os.path.join(run_dir, 'hostfile')
 
   # -- configuration -------------------------------------------------------
+
+  def env_for_runtime_probe_silence(self):
+    """The liveness probe silence (seconds) the runtimes run with: how long a
+    node may be quiet before it is probed and, failing, declared dead."""
+    return str(getattr(self, 'probe_silence_s', 0) or
+               os.environ.get('CLIO_SUITE_PROBE_SILENCE_S', '10'))
+
   def env(self):
     """Environment every daemon/mount/agent on a node runs with."""
     e = {
@@ -200,6 +233,20 @@ class Cluster:
         'CLIO_MEMFD_DIR': f'{self.local_root}/memfd',
         # Test-only partition hook (see partition()): absent file = none.
         'CLIO_TEST_PARTITION_FILE': f'{self.local_root}/test_partition',
+        # Test-only crash hook (see arm_kill_after_free()): absent = none.
+        'CLIO_TEST_KILL_AFTER_FREE_FILE':
+            f'{self.local_root}/test_kill_after_free',
+        # Test-only inode flush interleaving (see arm_inode_flush_delay()).
+        'CLIO_TEST_INODE_FLUSH_DELAY_FILE':
+            f'{self.local_root}/test_inode_flush_delay',
+        # Test-only tag-name add delay (see arm_name_add_delay()).
+        'CLIO_TEST_NAME_ADD_DELAY_FILE':
+            f'{self.local_root}/test_name_add_delay',
+        # Test-only hold of an owner's replacing write (arm_replace_hold()).
+        'CLIO_TEST_REPLACE_FILE': f'{self.local_root}/test_replace',
+        # Delay hooks set for the whole run (CLIO_TEST_*_DELAY_MS).
+        **{v: x for v, x in os.environ.items()
+           if re.fullmatch(r'CLIO_TEST_\w+_DELAY_MS', v)},
         'CTP_LOG_LEVEL': os.environ.get('CLIO_SUITE_LOG_LEVEL', 'warning'),
         'PATH': f'{self.bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
         # The login shell's LD_LIBRARY_PATH (e.g. another build's bin dir)
@@ -216,15 +263,22 @@ class Cluster:
     for k in ('CLIO_WTC_TRACE', 'CLIO_CTE_TRACE_PUT'):  # tracing (debug)
       if os.environ.get(k):
         e[k] = os.environ[k]
-    e['CLIO_PROBE_SILENCE_S'] = str(getattr(self, 'probe_silence_s', 0) or
-                                    os.environ.get(
-                                        'CLIO_SUITE_PROBE_SILENCE_S', '10'))
+    e['CLIO_PROBE_SILENCE_S'] = self.env_for_runtime_probe_silence()
     e['CLIO_NET_RETRY_TIMEOUT_S'] = os.environ.get(
         'CLIO_SUITE_NET_RETRY_TIMEOUT_S', '10')
     e['CLIO_NET_DEAD_FAIL_FAST'] = os.environ.get(
         'CLIO_SUITE_NET_DEAD_FAIL_FAST', '1')
     if self.attr_cache_s is not None:
       e['CLIO_FUSE_ATTR_CACHE_S'] = str(self.attr_cache_s)
+    if self.fs_backend in ('single_fs', 'shm_single'):
+      # shm_single: single_fs with its file data path through the shm
+      # write-through cache segment (shm_singlefs).
+      e['CLIO_FS_BACKEND'] = self.fs_backend
+      e['CLIO_SINGLE_FS_CORE_POOL'] = self.single_fs_core_pool
+    if self.fs_backend in ('hash', 'shm_hash'):
+      # shm_hash: the hash_fs module with the file data path in the FUSE
+      # daemon, through the shm write-through cache (shm_hashfs).
+      e['CLIO_FS_BACKEND'] = self.fs_backend
     # CLIO_SUITE_PASS_<NAME>=v exports <NAME>=v to every daemon, mount and
     # agent (e.g. CLIO_SUITE_PASS_CLIO_ALLOW_PTRACE=1 to gdb -p a daemon).
     for k, v in os.environ.items():
@@ -424,18 +478,27 @@ class Cluster:
       # Nothing but fsync may move bytes off the RAM tier: no replica on the
       # disk tier, and the periodic volatile->disk flush pushed out an hour.
       flush_period_ms = 3600000
-    organizer = ''
+    # The data reorganizer is its own chimod (571.0) driving the core over
+    # Local tasks; its policy keys go in its own compose entry, not the core's.
+    reorganizer = ''
     if tiered:
       flush_period_ms = 2000
-      organizer = (f'    organizer: "{self.organizer}"\n'
-                   f'    organizer_period_ms: {self.organizer_period_ms}\n')
-    if self.profile in ('persistent', 'tiered', 'safe', 'ares_tiers'):
-      # A local persistent replica (num_replicas) guards against losing a
-      # device. On the safe profile the slow tier is a safe_bdev array that
-      # already survives max_failures dead disks, so a second copy on that
-      # same array protects nothing and doubles every fsynced byte (#1140);
-      # the remote copy (node loss) is kept.
-      local_replicas = 0 if self.profile == 'safe' else 1
+      reorganizer = ('  - mod_name: clio_cte_data_reorganizer\n'
+                     '    pool_name: clio_cte_data_reorganizer\n'
+                     '    pool_query: local\n'
+                     '    pool_id: "571.0"\n'
+                     '    core_pool_id: "512.0"\n'
+                     f'    organizer: "{self.organizer}"\n'
+                     f'    organizer_period_ms: {self.organizer_period_ms}\n')
+    # single_fs stores straight into the core chain.
+    single_fs = self.fs_backend in ('single_fs', 'shm_single')
+    if self.profile in ('persistent', 'tiered', 'safe', 'ares_tiers') and \
+        not single_fs and self.replication != 'none':
+      # Replicated = 2 copies of each byte, one per node: the remote copy
+      # covers losing a node (and the device it sat on), so a local
+      # persistent replica on top (num_replicas) only doubled every byte
+      # again (#1460). CLIO_NUM_REPLICAS overrides it (measurements).
+      local_replicas = int(os.environ.get('CLIO_NUM_REPLICAS', '0'))
       chain = ('  - mod_name: clio_cte_replication\n'
                '    pool_name: clio_cte_replication\n'
                '    pool_query: local\n'
@@ -465,7 +528,7 @@ class Cluster:
                '    pool_id: "512.0"\n'
                '    durability: persistent\n'
                '    storage:\n'
-               f"{''.join(storage)}{perf}{organizer}"
+               f"{''.join(storage)}{perf}"
                '    dpe:\n'
                '      dpe_type: "max_bw"\n'
                f'{targets}')
@@ -499,7 +562,7 @@ class Cluster:
                '    pool_id: "512.0"\n'
                '    durability: volatile\n'
                '    storage:\n'
-               f"{''.join(ram_storage)}{organizer}"
+               f"{''.join(ram_storage)}"
                '    dpe:\n'
                '      dpe_type: "max_bw"\n'
                f'{targets}')
@@ -512,21 +575,58 @@ class Cluster:
       top_id = '563.0'
     # The shm cache (pool 568.0) sits on the chain top, below whatever
     # composes above it (clio-fs, stream), as in clio_default.yaml: every
-    # clio-fs tag and blob operation passes through it. md_only: the cache
-    # below (563 or the write-back cache) already holds the bytes, so it
-    # caches tag and blob metadata only. CLIO_FS_SUITE_SHM_CACHE=0 leaves it
-    # out (the chain then ends at top_id as before).
+    # clio-fs tag and blob operation passes through it. Data mode: it caches
+    # the bytes as well as the metadata, so a write completes as a copy into
+    # the segment (written through in the background) and a read of cached
+    # bytes needs no task. Sized to hold a whole Linux checkout and more:
+    # CLIO_FS_SUITE_SHM_CACHE_GB segment (default 8) and 1M entries.
+    # CLIO_FS_SUITE_SHM_CACHE=0 leaves it out (the chain then ends at
+    # top_id as before). CLIO_FS_SUITE_SHM_FILL_MAX_READ overrides the
+    # cache's fill_max_read (0: every read miss fills, the pre-#1469 rule).
+    # single_fs composes over it too (#1442 fixed: a fill that found no
+    # room left a cached size of 0).
     if os.environ.get('CLIO_FS_SUITE_SHM_CACHE', '1') != '0':
       shm_cache = ('  - mod_name: clio_cte_core_shm_cache_writethru\n'
                    '    pool_name: clio_cte_core_shm_cache_writethru\n'
                    '    pool_query: local\n'
                    '    pool_id: "568.0"\n'
                    f'    next_pool_id: "{top_id}"\n'
-                   '    md_only: true\n'
-                   '    capacity: "256M"\n')
+                   '    md_only: false\n'
+                   '    capacity: "'
+                   f'{os.environ.get("CLIO_FS_SUITE_SHM_CACHE_GB", "8")}G"\n'
+                   '    max_blobs: 1048576\n'
+                   + (f'    fill_max_read: "{fmr}"\n' if (fmr := os.environ.get(
+                       'CLIO_FS_SUITE_SHM_FILL_MAX_READ')) else '')
+                   + f'    sharer_log_path: "{lr}/data/cte_wtc_sharers"\n')
       top_id = '568.0'
     else:
       shm_cache = ''
+    fs_mod = ('clio_cte_hash_fs' if self.fs_backend in ('hash', 'shm_hash')
+              else 'clio_cte_filesystem')
+    # hash_fs stores its directory blocks below the caches: straight on the
+    # persistent core (or the replication chimod over it), one durable put
+    # per commit. CLIO_FS_SUITE_META_POOL=0 keeps them on the data chain.
+    if (self.fs_backend in ('hash', 'shm_hash') and storage and
+        os.environ.get('CLIO_FS_SUITE_META_POOL', '1') != '0'):
+      fs_extra += f'    meta_pool_id: "{fs_next}"\n'
+    if single_fs:
+      pools = ''  # the namespace lives in the FUSE daemon
+      self.single_fs_core_pool = top_id
+    else:
+      pools = (f'  - mod_name: clio_cte_stream\n'
+               f'    pool_name: clio_cte_stream\n'
+               f'    pool_query: local\n'
+               f'    pool_id: "565.0"\n'
+               f'    next_pool_id: "{top_id}"\n'
+               f'    staging_pool_id: "{fs_next}"\n'
+               f'{stream_extra}'
+               f'  - mod_name: {fs_mod}\n'
+               f'    pool_name: {fs_mod}\n'
+               f'    pool_query: local\n'
+               f'    pool_id: "560.0"\n'
+               f'    next_pool_id: "{top_id}"\n'
+               f'    stream_pool_id: "565.0"\n'
+               f'{fs_extra}')
     cfg = f"""# Generated by clio_fs_suite/cluster.py -- profile {self.profile}
 memory:
   main_segment_size: auto
@@ -541,19 +641,7 @@ runtime:
   queue_depth: 1024
   conf_dir: {lr}/conf
 compose:
-{self.safe_compose()}{cores}{chain}{top}{shm_cache}  - mod_name: clio_cte_stream
-    pool_name: clio_cte_stream
-    pool_query: local
-    pool_id: "565.0"
-    next_pool_id: "{top_id}"
-    staging_pool_id: "{fs_next}"
-{stream_extra}  - mod_name: clio_cte_filesystem
-    pool_name: clio_cte_filesystem
-    pool_query: local
-    pool_id: "560.0"
-    next_pool_id: "{top_id}"
-    stream_pool_id: "565.0"
-{fs_extra}"""
+{self.safe_compose()}{cores}{reorganizer}{chain}{top}{shm_cache}{pools}"""
     with open(self.conf, 'w') as f:
       f.write(cfg)
 
@@ -569,7 +657,8 @@ compose:
     sh(host, f'pkill -9 -u $USER -f "[c]lio_cte_fuse" ; '
              f'pkill -9 -u $USER -f "[c]lio_run" ; sleep 0.5; '
              f'rm -rf {self.local_root}/data {self.local_root}/memfd '
-             f'{self.local_root}/conf {self.local_root}/test_partition; '
+             f'{self.local_root}/conf {self.local_root}/test_partition '
+             f'{self.local_root}/test_replace; '
              f'mkdir -p {self.local_root}/data; {self.seal_mnt_cmd()}'
              + (f'; rm -rf {self.ssd_root}/data {self.hdd_root}/data; '
                 f'mkdir -p {self.ssd_root}/data {self.hdd_root}/data'
@@ -588,7 +677,11 @@ compose:
 
   def start_runtime(self, host, fresh=False):
     """Launch `clio_run start` detached on host. It recovers the node's
-    persistent state; fresh=True passes --fresh (discard it, start empty)."""
+    persistent state; fresh=True passes --fresh (discard it, start empty).
+    With runtime='embedded' the FUSE daemon is the runtime: start it."""
+    if self.runtime == 'embedded':
+      self._launch_fuse(host)
+      return
     log = self.log_path(host, 'runtime')
     args = 'start --fresh' if fresh else 'start'
     # Never start over a daemon that has not finished exiting (see
@@ -643,11 +736,16 @@ compose:
     return False
 
   def runtime_pid(self, host):
+    if self.runtime == 'embedded':
+      return self.fuse_pid(host)
     rc, out = sh(host, 'pgrep -u $USER -f "^[^ ]*[c]lio_run (start|restart)"')
     return [int(x) for x in out.split()] if rc == 0 else []
 
   def stop_runtime(self, host, timeout=60):
     """Graceful `clio_run stop`; falls back to SIGKILL after timeout."""
+    if self.runtime == 'embedded':
+      self.unmount(host)
+      return True
     sh(host, f'{self.env_prefix()} timeout {timeout} '
              f'{self.bin_dir}/clio_run stop', timeout=timeout + 15)
     t0 = time.time()
@@ -664,6 +762,68 @@ compose:
     ids = ' '.join(str(i) for i in node_ids)
     sh(host, f'echo "{ids}" > {self.local_root}/test_partition')
 
+  def arm_kill_after_free(self, host, pattern=''):
+    """Make `host`'s daemon SIGKILL itself right after it next frees the
+    blocks of a blob whose name matches `pattern` (a regex; '' = any blob).
+    Test hook CLIO_TEST_KILL_AFTER_FREE_FILE (#1513)."""
+    sh(host, f'printf "%s\\n" {shlex.quote(pattern)} '
+             f'> {self.local_root}/test_kill_after_free')
+
+  def disarm_kill_after_free(self, host):
+    """Undo arm_kill_after_free() on `host`."""
+    sh(host, f'rm -f {self.local_root}/test_kill_after_free')
+
+  def arm_inode_flush_delay(self, host, ino, us):
+    """Make `host`'s hash_fs hold inode `ino` (st_ino, the packed id) for
+    `us` microseconds before each store of its record, and make a flush
+    waiting on another task's store of it check what it owes right after
+    that store ends, then wait us/3 before looking again -- the window in
+    which a third task takes the record (#1514). Test hook
+    CLIO_TEST_INODE_FLUSH_DELAY_FILE; takes effect within ~0.5 s."""
+    sh(host, f'echo "{int(ino)} {int(us)}" > '
+             f'{self.local_root}/test_inode_flush_delay')
+
+  def disarm_inode_flush_delay(self, host):
+    """Undo arm_inode_flush_delay() on `host`."""
+    sh(host, f'rm -f {self.local_root}/test_inode_flush_delay')
+
+  def arm_name_add_delay(self, host, prefix, ms):
+    """Make `host`'s hash_fs hold every tag-name batch that adds a name
+    starting with `prefix` for `ms` milliseconds before sending it: the
+    window in which another container's later rename or unlink of the same
+    name reaches the CTE first (#1519). Test hook
+    CLIO_TEST_NAME_ADD_DELAY_FILE; takes effect within ~0.5 s."""
+    sh(host, f'echo {shlex.quote(prefix)} {int(ms)} > '
+             f'{self.local_root}/test_name_add_delay')
+
+  def disarm_name_add_delay(self, host):
+    """Undo arm_name_add_delay() on `host`."""
+    sh(host, f'rm -f {self.local_root}/test_name_add_delay')
+
+  def arm_replace_hold(self, host, ms, fail=()):
+    """Make `host` hold the first put, the first truncate and the first delete
+    that replace a blob a stand-in still owes it for `ms` milliseconds, then
+    fail those whose kind is in `fail` (test hook CLIO_TEST_REPLACE_FILE)."""
+    self.disarm_replace_hold(host)
+    sh(host, f'echo "{int(ms)} {",".join(fail)}" > '
+             f'{self.local_root}/test_replace')
+
+  def disarm_replace_hold(self, host):
+    """Undo arm_replace_hold() on `host`."""
+    sh(host, f'rm -rf {self.local_root}/test_replace '
+             f'{self.local_root}/test_replace.*')
+
+  def fail_tier(self, host):
+    """Make every I/O on `host`'s disk tier fail (fault-injection marker)."""
+    # CTE names the backing file after its node: <path>_node<k>.
+    return sh(host, f'for f in {self.local_root}/data/cte_disk_tier.dat_node'
+                    f'*[0-9]; do touch $f.fail; done')
+
+  def revive_tier(self, host):
+    """Undo fail_tier() on `host`."""
+    return sh(host, f'rm -f {self.local_root}/data/'
+                    f'cte_disk_tier.dat_node*.fail')
+
   def heal(self, host):
     """Undo partition() on `host`."""
     sh(host, f'rm -f {self.local_root}/test_partition')
@@ -674,6 +834,11 @@ compose:
     address space, I/O in flight): a restart in that window failed to bind
     ("Failed to initialize Clio runtime") while runtime_up() saw the dying
     process's socket and reported the node up (reliability6)."""
+    if self.runtime == 'embedded':
+      sh(host, f'pkill -{sig} -u $USER -f "[c]lio_cte_fuse"')
+      if sig == 'KILL':
+        self.force_unmount(host)
+      return
     sh(host, f'pkill -{sig} -u $USER -f "[c]lio_run (start|restart)"')
     if sig != 'KILL':
       return
@@ -685,7 +850,16 @@ compose:
       time.sleep(0.5)
 
   def mount(self, host, timeout=90):
-    """Start clio_cte_fuse on host and wait for a usable mount."""
+    """Start clio_cte_fuse on host and wait for a usable mount. Embedded:
+    start_runtime already launched it (it is the runtime); just wait."""
+    if self.runtime == 'embedded' and self.fuse_pid(host):
+      return self._wait_mount(host, timeout)
+    self._launch_fuse(host)
+    return self._wait_mount(host, timeout)
+
+  def _launch_fuse(self, host):
+    """Start clio_cte_fuse detached on host (embedded: with the runtime
+    in-process, CLIO_WITH_RUNTIME=1)."""
     log = self.log_path(host, 'fuse')
     # Any mount still at the mountpoint is a stale one (dead daemon): the
     # setuid fusermount3 then fails with EACCES on it. Clear it first.
@@ -695,11 +869,15 @@ compose:
         break
       self.force_unmount(host)
       time.sleep(0.5)
+    embed = ' CLIO_WITH_RUNTIME=1' if self.runtime == 'embedded' else ''
     sh(host, f'{self.seal_mnt_cmd()}; echo "=== {time.ctime()} mount" >> {log};'
-             f' {self.env_prefix()} nohup {self._gdb("fuse")}'
+             f' {self.env_prefix()}{embed} nohup {self._gdb("fuse")}'
              f'{self.bin_dir}/clio_cte_fuse '
              f'{self.mnt} -f {os.environ.get("CLIO_SUITE_FUSE_ARGS", "")} '
              f'</dev/null >>{log} 2>&1 &')
+
+  def _wait_mount(self, host, timeout):
+    """Wait until host's mount answers stat."""
     t0 = time.time()
     while time.time() - t0 < timeout:
       rc, _ = sh(host, f'grep -q " {self.mnt} " /proc/self/mountinfo && '

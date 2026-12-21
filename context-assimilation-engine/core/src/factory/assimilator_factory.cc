@@ -122,11 +122,6 @@ std::unique_ptr<BaseAssimilator> AssimilatorFactory::Get(
          "(CAE_ENABLE_HTTP)");
     return nullptr;
 #endif
-  } else if (protocol == "csv") {
-    HLOG(kDebug,
-         "AssimilatorFactory: Creating CsvFileAssimilator for 'csv' protocol");
-    // One CTE tag per (filtered) column, laid out like an HDF5 dataset
-    return std::make_unique<CsvFileAssimilator>(cte_client_);
   } else if (protocol == "dataverse") {
 #ifdef CAE_ENABLE_DATAVERSE
     HLOG(kDebug,
@@ -140,6 +135,11 @@ std::unique_ptr<BaseAssimilator> AssimilatorFactory::Get(
          "(CAE_ENABLE_DATAVERSE)");
     return nullptr;
 #endif
+  } else if (protocol == "csv") {
+    HLOG(kDebug,
+         "AssimilatorFactory: Creating CsvFileAssimilator for 'csv' protocol");
+    // One CTE tag per (filtered) column, laid out like an HDF5 dataset
+    return std::make_unique<CsvFileAssimilator>(cte_client_);
   } else if (protocol == "string") {
     HLOG(kDebug,
          "AssimilatorFactory: Creating StringDataAssimilator for 'string' "

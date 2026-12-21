@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,46 @@ TEST_CASE("TransactionLog - Open Log Sync Size", "[cte][txnlog]") {
 
   log.Close();
   TxnRemove(path);
+}
+
+TEST_CASE("TransactionLog - Sync reports success on a healthy log",
+          "[cte][txnlog]") {
+  std::string path = TxnTempFile("txn_sync_ok");
+  TxnRemove(path);
+  TransactionLog log;
+  log.Open(path, 4096);
+  TxnDelTag txn;
+  txn.tag_major_ = 1;
+  txn.tag_minor_ = 2;
+  log.Log(TxnType::kDelTag, txn);
+  REQUIRE(log.Sync());
+  REQUIRE(log.Sync());  // clean: nothing to flush, still durable
+  REQUIRE_FALSE(log.SyncFailed());
+  log.Close();
+  TxnRemove(path);
+}
+
+/**
+ * #1443: a log whose records cannot be written must say so, and keep
+ * saying so. /dev/full accepts the open and fails every write with ENOSPC,
+ * the same as a full device under the WAL.
+ */
+TEST_CASE("TransactionLog - a failed sync is reported and sticky",
+          "[cte][txnlog]") {
+  if (!fs::exists("/dev/full")) return;
+  TransactionLog log;
+  log.Open("/dev/full", 4096);
+  REQUIRE(log.IsActive());
+  TxnDelTag txn;
+  txn.tag_major_ = 3;
+  txn.tag_minor_ = 4;
+  log.Log(TxnType::kDelTag, txn);
+  REQUIRE_FALSE(log.Sync());
+  REQUIRE(log.SyncFailed());
+  // A retry must not report durability: nothing new was written, yet the
+  // earlier records are still lost.
+  REQUIRE_FALSE(log.Sync());
+  log.Close();
 }
 
 TEST_CASE("TransactionLog - CreateNewBlob roundtrip", "[cte][txnlog]") {
@@ -137,6 +178,65 @@ TEST_CASE("TransactionLog - ExtendBlob roundtrip with blocks", "[cte][txnlog]") 
   // PoolQuery raw bytes round-trip
   REQUIRE(std::memcmp(&out.new_blocks_[0].target_query_,
                       &blk0.target_query_, sizeof(clio::run::PoolQuery)) == 0);
+
+  log.Close();
+  TxnRemove(path);
+}
+
+TEST_CASE("TransactionLog - ExtendBlobTail roundtrip", "[cte][txnlog]") {
+  // #1488: a put that changed only the end of a layout logs that end.
+  std::string path = TxnTempFile("txn_extend_blob_tail");
+  TxnRemove(path);
+
+  TransactionLog log;
+  log.Open(path, 4096);
+
+  TxnExtendBlobTail txn;
+  txn.tag_major_ = 5;
+  txn.tag_minor_ = 6;
+  txn.blob_name_ = "d.0";
+  txn.first_ = 107;
+  txn.prefix_bytes_ = 438272;
+  txn.wall_ns_ = 1759800000987654321ULL;
+  TxnExtendBlobBlock blk;
+  blk.bdev_major_ = 600;
+  blk.bdev_minor_ = 3;
+  blk.target_query_ = clio::run::PoolQuery::Local();
+  blk.target_offset_ = 1u << 20;
+  blk.size_ = 3500;
+  txn.blocks_.push_back(blk);
+  log.Log(TxnType::kExtendBlobTail, txn);
+  // A truncating put: no blocks after first_.
+  TxnExtendBlobTail cut = txn;
+  cut.first_ = 2;
+  cut.blocks_.clear();
+  log.Log(TxnType::kExtendBlobTail, cut);
+  log.Sync();
+
+  auto entries = log.Load();
+  REQUIRE(entries.size() == 2);
+  REQUIRE(entries[0].type_ == TxnType::kExtendBlobTail);
+  TxnExtendBlobTail out =
+      TransactionLog::DeserializeExtendBlobTail(entries[0].payload_);
+  REQUIRE(out.tag_major_ == 5);
+  REQUIRE(out.tag_minor_ == 6);
+  REQUIRE(out.blob_name_ == "d.0");
+  REQUIRE(out.first_ == 107);
+  REQUIRE(out.prefix_bytes_ == 438272);
+  REQUIRE(out.wall_ns_ == 1759800000987654321ULL);
+  REQUIRE(out.blocks_.size() == 1);
+  REQUIRE(out.blocks_[0].bdev_major_ == 600);
+  REQUIRE(out.blocks_[0].bdev_minor_ == 3);
+  REQUIRE(out.blocks_[0].target_offset_ == (1u << 20));
+  REQUIRE(out.blocks_[0].size_ == 3500);
+  REQUIRE(std::memcmp(&out.blocks_[0].target_query_, &blk.target_query_,
+                      sizeof(clio::run::PoolQuery)) == 0);
+  // The record is far smaller than the full layout it stands for.
+  REQUIRE(entries[0].payload_.size() < 200);
+  TxnExtendBlobTail out2 =
+      TransactionLog::DeserializeExtendBlobTail(entries[1].payload_);
+  REQUIRE(out2.first_ == 2);
+  REQUIRE(out2.blocks_.empty());
 
   log.Close();
   TxnRemove(path);
@@ -478,6 +578,219 @@ TEST_CASE("TransactionLog - Truncated trailing record is skipped",
   REQUIRE(entries[0].type_ == TxnType::kCreateTag);
 
   log.Close();
+  TxnRemove(path);
+}
+
+TEST_CASE("TransactionLog - WAL2 shard is read and migrated to WAL3",
+          "[cte][txnlog]") {
+  // Issue #270 appended federation_id_ to PoolQuery, so the raw query in
+  // ExtendBlob blocks grew. A WAL2 shard written before that must still
+  // replay, and records appended after it must replay too.
+  std::string path = TxnTempFile("txn_wal2_compat");
+  TxnRemove(path);
+
+  // Hand-write a WAL2 shard: magic, then one kExtendBlob record whose
+  // block query is the legacy 56-byte PoolQuery prefix.
+  clio::run::PoolQuery q = clio::run::PoolQuery::DirectId(5);
+  {
+    std::vector<char> payload;
+    auto put = [&payload](const void *p, size_t n) {
+      const char *c = static_cast<const char *>(p);
+      payload.insert(payload.end(), c, c + n);
+    };
+    clio::run::u32 u;
+    u = 9; put(&u, 4);                         // tag_major_
+    u = 10; put(&u, 4);                        // tag_minor_
+    const std::string name = "legacy_blob";
+    u = static_cast<clio::run::u32>(name.size()); put(&u, 4);
+    put(name.data(), name.size());             // blob_name_
+    u = 1; put(&u, 4);                         // one block
+    u = 512; put(&u, 4);                       // bdev_major_
+    u = 7; put(&u, 4);                         // bdev_minor_
+    put(&q, clio::run::PoolQuery::kLegacySize);  // legacy query
+    clio::run::u64 v = 4096; put(&v, 8);       // target_offset_
+    v = 1024; put(&v, 8);                      // size_
+    v = 123; put(&v, 8);                       // wall_ns_
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    uint32_t magic = TransactionLog::kWalMagicV2;
+    out.write(reinterpret_cast<const char *>(&magic), 4);
+    uint8_t type = static_cast<uint8_t>(TxnType::kExtendBlob);
+    clio::run::u64 seq = 1;
+    uint32_t size = static_cast<uint32_t>(payload.size());
+    out.write(reinterpret_cast<const char *>(&type), 1);
+    out.write(reinterpret_cast<const char *>(&seq), 8);
+    out.write(reinterpret_cast<const char *>(&size), 4);
+    out.write(payload.data(), payload.size());
+  }
+
+  auto check = [&q](const WalRecord &rec) {
+    REQUIRE(rec.type_ == TxnType::kExtendBlob);
+    TxnExtendBlob out = TransactionLog::DeserializeExtendBlob(rec.payload_);
+    REQUIRE(out.tag_major_ == 9);
+    REQUIRE(out.blob_name_ == "legacy_blob");
+    REQUIRE(out.new_blocks_.size() == 1);
+    REQUIRE(out.new_blocks_[0].bdev_minor_ == 7);
+    REQUIRE(out.new_blocks_[0].target_query_.IsDirectIdMode());
+    REQUIRE(out.new_blocks_[0].target_query_.GetContainerId() == 5u);
+    REQUIRE_FALSE(out.new_blocks_[0].target_query_.IsFederated());
+    REQUIRE(out.new_blocks_[0].target_offset_ == 4096);
+    REQUIRE(out.new_blocks_[0].size_ == 1024);
+    REQUIRE(out.wall_ns_ == 123);
+  };
+
+  // Open migrates the shard to WAL3; the old record still reads back.
+  TransactionLog log;
+  log.Open(path, 4096);
+  {
+    std::ifstream in(path, std::ios::binary);
+    uint32_t magic = 0;
+    in.read(reinterpret_cast<char *>(&magic), 4);
+    REQUIRE(magic == TransactionLog::kWalMagic);
+  }
+  TxnCreateNewBlob nb;
+  nb.tag_major_ = 1;
+  nb.tag_minor_ = 2;
+  nb.blob_name_ = "after";
+  log.Log(TxnType::kCreateNewBlob, nb);
+  log.Sync();
+  auto entries = log.Load();
+  REQUIRE(entries.size() == 2);
+  check(entries[0]);
+  REQUIRE(entries[1].type_ == TxnType::kCreateNewBlob);
+
+  log.Close();
+  TxnRemove(path);
+}
+
+/** Log `n` CreateTag records named t0..t(n-1) to an open log. */
+static void TxnLogTags(TransactionLog &log, int first, int n) {
+  for (int i = first; i < first + n; ++i) {
+    TxnCreateTag txn;
+    txn.tag_name_ = "t" + std::to_string(i);
+    txn.tag_major_ = 1;
+    txn.tag_minor_ = static_cast<clio::run::u32>(i);
+    log.Log(TxnType::kCreateTag, txn);
+  }
+  log.Sync();
+}
+
+/** Append `n` zero bytes to a file, as a power loss can leave a tail. */
+static void TxnAppendZeros(const std::string &path, size_t n) {
+  std::ofstream ofs(path, std::ios::binary | std::ios::app);
+  std::vector<char> z(n, 0);
+  ofs.write(z.data(), static_cast<std::streamsize>(z.size()));
+}
+
+TEST_CASE("TransactionLog - a zeroed tail ends the shard, earlier records kept",
+          "[cte][txnlog]") {
+  std::string path = TxnTempFile("txn_zero_tail");
+  TxnRemove(path);
+  {
+    TransactionLog log;
+    log.Open(path, 1 << 20);
+    TxnLogTags(log, 0, 3);
+    log.Close();
+  }
+  TxnAppendZeros(path, 4096);
+  TransactionLog reader;
+  reader.Configure(path, 1 << 20);
+  auto res = reader.LoadChecked();
+  REQUIRE(res.records.size() == 3);
+  REQUIRE(res.valid_end + 4096 == res.file_size);
+  REQUIRE_FALSE(res.why.empty());
+  TxnRemove(path);
+}
+
+TEST_CASE("TransactionLog - reopening cuts a bad tail so new records survive",
+          "[cte][txnlog]") {
+  std::string path = TxnTempFile("txn_cut_tail");
+  TxnRemove(path);
+  clio::run::u64 good_size = 0;
+  {
+    TransactionLog log;
+    log.Open(path, 1 << 20);
+    TxnLogTags(log, 0, 3);
+    log.Close();
+    good_size = fs::file_size(path);
+  }
+  TxnAppendZeros(path, 1000);
+  {
+    TransactionLog log;
+    log.Open(path, 1 << 20);  // cuts the zeros, keeps a copy
+    REQUIRE(fs::file_size(path) == good_size);
+    REQUIRE(fs::exists(path + ".bad." + std::to_string(good_size)));
+    TxnLogTags(log, 3, 2);
+    log.Close();
+  }
+  TransactionLog reader;
+  reader.Configure(path, 1 << 20);
+  auto entries = reader.Load();
+  REQUIRE(entries.size() == 5);
+  TxnCreateTag last = TransactionLog::DeserializeCreateTag(entries[4].payload_);
+  REQUIRE(last.tag_name_ == "t4");
+  TxnRemove(path + ".bad." + std::to_string(good_size));
+  TxnRemove(path);
+}
+
+TEST_CASE("TransactionLog - a record that does not decode ends the shard",
+          "[cte][txnlog]") {
+  std::string path = TxnTempFile("txn_bad_record");
+  TxnRemove(path);
+  {
+    TransactionLog log;
+    log.Open(path, 1 << 20);
+    TxnLogTags(log, 0, 2);
+    log.Close();
+  }
+  {
+    // A whole record whose 2-byte payload is too short for a CreateNewBlob.
+    std::ofstream ofs(path, std::ios::binary | std::ios::app);
+    uint8_t type = static_cast<uint8_t>(TxnType::kCreateNewBlob);
+    uint64_t seq = 99;
+    uint32_t size = 2;
+    ofs.write(reinterpret_cast<const char *>(&type), 1);
+    ofs.write(reinterpret_cast<const char *>(&seq), 8);
+    ofs.write(reinterpret_cast<const char *>(&size), 4);
+    ofs.write("ab", 2);
+  }
+  {
+    TransactionLog log;
+    log.Configure(path, 1 << 20);
+    REQUIRE(log.LoadChecked().records.size() == 2);
+  }
+  TxnRemove(path);
+}
+
+
+TEST_CASE("TransactionLog - at most a few cut tails are kept per shard",
+          "[cte][txnlog]") {
+  std::string path = TxnTempFile("txn_cut_cap");
+  TxnRemove(path);
+  auto copies = [&path]() {
+    size_t n = 0;
+    const std::string prefix = fs::path(path).filename().string() + ".bad.";
+    for (const auto &e : fs::directory_iterator(fs::path(path).parent_path())) {
+      if (e.path().filename().string().rfind(prefix, 0) == 0) ++n;
+    }
+    return n;
+  };
+  for (int round = 0; round < 6; ++round) {
+    {
+      TransactionLog log;
+      log.Open(path, 1 << 20);  // cuts the previous round's zeros
+      TxnLogTags(log, round, 1);
+      log.Close();
+    }
+    TxnAppendZeros(path, 100);
+  }
+  REQUIRE(copies() == 3);
+  for (const auto &e : fs::directory_iterator(fs::path(path).parent_path())) {
+    if (e.path().string().rfind(path + ".bad.", 0) == 0) TxnRemove(e.path().string());
+  }
+  TransactionLog reader;
+  reader.Configure(path, 1 << 20);
+  REQUIRE(reader.LoadChecked().records.size() == 6);
   TxnRemove(path);
 }
 

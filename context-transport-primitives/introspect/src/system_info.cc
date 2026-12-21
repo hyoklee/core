@@ -51,6 +51,7 @@
 // LCOV_EXCL_STOP
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1137,6 +1138,55 @@ bool SystemInfo::IsProcessAlive(int pid) {
 #endif
 }
 
+unsigned long long SystemInfo::GetBootTicks() {
+#if defined(__linux__)
+  static const long hz = sysconf(_SC_CLK_TCK);
+  struct timespec ts;
+  if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) return 0;
+  return static_cast<unsigned long long>(ts.tv_sec) * hz +
+         static_cast<unsigned long long>(ts.tv_nsec) / (1000000000L / hz);
+#else
+  return 0;
+#endif
+}
+
+bool SystemInfo::IsProcessGone(int pid, unsigned long long seen_ticks) {
+  if (!IsProcessAlive(pid)) return true;
+#if defined(__linux__)
+  char buf[1024];
+  const std::string path = "/proc/" + std::to_string(pid) + "/stat";
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return !IsProcessAlive(pid);
+  const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) return !IsProcessAlive(pid);
+  buf[n] = '\0';
+  // "<pid> (<name>) <state> ...": the name may hold spaces and parentheses, so
+  // count fields from its last ')'.
+  const char *p = strrchr(buf, ')');
+  if (p == nullptr || p[1] != ' ') return false;
+  const char state = p[2];
+  unsigned long long threads = 0, start_ticks = 0;
+  // 17 fields between the state and the thread count, then one more, then the
+  // start time.
+  if (sscanf(p + 3,
+             "%*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s "
+             "%llu %*s %llu",
+             &threads, &start_ticks) != 2) {
+    return false;
+  }
+  // The state is the main thread's. It is also 'Z' when only that thread has
+  // ended, or while a killed process still has a thread in the kernel; then the
+  // others are still counted. A thread leaves the count after it has let go of
+  // its memory, so a zombie with a count of 1 can't touch anything shared.
+  if ((state == 'Z' || state == 'X') && threads <= 1) return true;
+  return seen_ticks != 0 && start_ticks > seen_ticks;
+#else
+  (void)seen_ticks;
+  return false;
+#endif
+}
+
 std::string SystemInfo::GetModuleDirectory() {
 #if CTP_ENABLE_PROCFS_SYSINFO
   Dl_info dl_info;
@@ -1325,10 +1375,14 @@ void SystemInfo::TerminateChild(SpawnedProcess &proc, int grace_ms) {
     pid_t r = waitpid(proc.pid, &status, WNOHANG);
     if (r == 0) {  // still running: graceful SIGTERM, then SIGKILL
       kill(proc.pid, SIGTERM);
+      // A wall-clock deadline, not a count of sleeps: a sleep can last far
+      // longer than asked on a loaded host (#1490).
+      const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(grace_ms);
       bool reaped = false;
-      for (int i = 0; i < grace_ms / 100; ++i) {
+      while (std::chrono::steady_clock::now() < deadline) {
         if (waitpid(proc.pid, &status, WNOHANG) != 0) { reaped = true; break; }
-        struct timespec ts = {0, 100 * 1000 * 1000};  // 100 ms
+        struct timespec ts = {0, 10 * 1000 * 1000};  // 10 ms
         nanosleep(&ts, nullptr);
       }
       if (!reaped) {
@@ -1360,9 +1414,13 @@ bool SystemInfo::WaitForChild(SpawnedProcess &proc, int timeout_ms,
 #if CTP_ENABLE_PROCFS_SYSINFO
   int status = 0;
   pid_t r = 0;
-  for (int waited = 0; proc.pid > 0; waited += 10) {
+  // A wall-clock deadline, not a count of 10 ms sleeps: on a loaded macOS
+  // runner each sleep took ~65 ms, so a 1.5 s wait ran ~10 s (#1490).
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(timeout_ms);
+  while (proc.pid > 0) {
     r = waitpid(proc.pid, &status, WNOHANG);
-    if (r != 0 || waited >= timeout_ms) break;
+    if (r != 0 || std::chrono::steady_clock::now() >= deadline) break;
     struct timespec ts = {0, 10 * 1000 * 1000};  // 10 ms
     nanosleep(&ts, nullptr);
   }

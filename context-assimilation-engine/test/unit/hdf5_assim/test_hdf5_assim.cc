@@ -235,6 +235,76 @@ bool GenerateTestHDF5File(const std::string& file_path) {
     HLOG(kInfo, "Created /table: compound table of 20 records with attributes");
   }
 
+  // Dataset 6: strings, as h5py writes them. /meta is a group that holds only
+  // attributes (UTF-8 variable-length, ASCII fixed-length, and a numpy bool,
+  // which h5py stores as an enum FALSE/TRUE, and an enum array holding a
+  // value that is no member); /labels holds a UTF-8 variable-length string
+  // dataset and a fixed-length "S4" one. /dangling is a soft link to nothing,
+  // which the group-attribute walk must skip.
+  {
+    hid_t scalar = H5Screate(H5S_SCALAR);
+    hid_t u8 = H5Tcopy(H5T_C_S1);
+    H5Tset_size(u8, H5T_VARIABLE);
+    H5Tset_cset(u8, H5T_CSET_UTF8);
+    hid_t s4 = H5Tcopy(H5T_C_S1);
+    H5Tset_size(s4, 4);
+    hid_t be = H5Tenum_create(H5T_NATIVE_INT8);
+    int8_t fv = 0, tv = 1;
+    H5Tenum_insert(be, "FALSE", &fv);
+    H5Tenum_insert(be, "TRUE", &tv);
+    auto put = [&](hid_t obj, const char* name, hid_t type, const void* v) {
+      hid_t a = H5Acreate2(obj, name, type, scalar, H5P_DEFAULT, H5P_DEFAULT);
+      H5Awrite(a, type, v);
+      H5Aclose(a);
+    };
+    hid_t meta = H5Gcreate2(file_id, "/meta", H5P_DEFAULT, H5P_DEFAULT,
+                            H5P_DEFAULT);
+    const char* pid = "P0001";
+    put(meta, "participant_id", u8, &pid);
+    put(meta, "code", s4, "RKP\0");
+    put(meta, "video", be, &tv);
+    hid_t color = H5Tenum_create(H5T_NATIVE_INT8);
+    const int8_t red = 0, green = 1;
+    H5Tenum_insert(color, "RED", &red);
+    H5Tenum_insert(color, "GREEN", &green);
+    hsize_t two_colors[1] = {2};
+    hid_t csp = H5Screate_simple(1, two_colors, NULL);
+    const int8_t colors[2] = {green, 7};  // 7 names no member: null
+    hid_t ca = H5Acreate2(meta, "color", color, csp, H5P_DEFAULT, H5P_DEFAULT);
+    H5Awrite(ca, color, colors);
+    H5Aclose(ca);
+    H5Sclose(csp);
+    H5Tclose(color);
+    H5Gclose(meta);
+    H5Lcreate_soft("/nowhere", file_id, "/dangling", H5P_DEFAULT, H5P_DEFAULT);
+
+    hid_t labels = H5Gcreate2(file_id, "/labels", H5P_DEFAULT, H5P_DEFAULT,
+                              H5P_DEFAULT);
+    const char* names[3] = {"start", "", "pr\xc3\xa9"};  // "pré"
+    hsize_t three[1] = {3};
+    hid_t sp3 = H5Screate_simple(1, three, NULL);
+    hid_t ds = H5Dcreate2(labels, "names", u8, sp3, H5P_DEFAULT, H5P_DEFAULT,
+                          H5P_DEFAULT);
+    H5Dwrite(ds, u8, H5S_ALL, H5S_ALL, H5P_DEFAULT, names);
+    const char* unit = "m/s^2";
+    put(ds, "units", u8, &unit);
+    H5Dclose(ds);
+    hsize_t two[1] = {2};
+    hid_t sp2 = H5Screate_simple(1, two, NULL);
+    ds = H5Dcreate2(labels, "codes", s4, sp2, H5P_DEFAULT, H5P_DEFAULT,
+                    H5P_DEFAULT);
+    H5Dwrite(ds, s4, H5S_ALL, H5S_ALL, H5P_DEFAULT, "RKP\0LS\0\0");
+    H5Dclose(ds);
+    H5Sclose(sp2);
+    H5Sclose(sp3);
+    H5Gclose(labels);
+    H5Tclose(be);
+    H5Tclose(s4);
+    H5Tclose(u8);
+    H5Sclose(scalar);
+    HLOG(kInfo, "Created /meta and /labels: string datasets and attributes");
+  }
+
   H5Fclose(file_id);
   HLOG(kSuccess, "Test HDF5 file generated successfully");
   return true;
@@ -818,6 +888,33 @@ int main(int argc, char* argv[]) {
         exit_code = 1;
       }
       if (exit_code == 0) HLOG(kSuccess, "compound table and attributes OK");
+
+      // Strings: variable-length ones are stored as their bytes, each
+      // NUL-terminated (not as the pointers H5Dread returns); UTF-8
+      // attributes convert; an attribute-only group gets its own tag.
+      auto get = [&](const std::string& tag, const std::string& blob) {
+        auto t = cte_client->AsyncGetOrCreateTag(kTestTagBase + tag);
+        t.Wait();
+        return ReadBlob(cte_client, t->tag_id_, blob);
+      };
+      const std::pair<std::string, std::string> checks[] = {
+          {get("/labels/names", "description"), "tensor<vstring, 3>"},
+          {get("/labels/names", "chunk_0"),
+           std::string("start\0\0pr\xc3\xa9\0", 12)},
+          {get("/labels/names", "attributes"), "{\"units\":\"m/s^2\"}"},
+          {get("/labels/codes", "description"), "tensor<S4, 2>"},
+          {get("/labels/codes", "chunk_0"), std::string("RKP\0LS\0\0", 8)},
+          {get("/meta", "attributes"),
+           "{\"code\":\"RKP\",\"color\":[\"GREEN\",null],"
+           "\"participant_id\":\"P0001\",\"video\":true}"},
+      };
+      for (const auto& c : checks) {
+        if (c.first != c.second) {
+          HLOG(kError, "string check: got '{}', want '{}'", c.first, c.second);
+          exit_code = 1;
+        }
+      }
+      if (exit_code == 0) HLOG(kSuccess, "string datasets and attributes OK");
     }
 
     // Step 7b: the same file, staged for the HDF5 VOL connector

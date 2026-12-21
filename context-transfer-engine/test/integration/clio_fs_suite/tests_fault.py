@@ -17,6 +17,7 @@ import re
 import time
 
 from cluster import parallel, sh
+from placement import page_owner
 from suite import TestUnsupported, test
 from tests_dist import _tags_match, check_records, runs_to_set
 
@@ -235,6 +236,82 @@ def t_double_crash(ctx):
   audit_all(ctx, root2, exp2, 'generation 2 after crash')
 
 
+def _fill_for_crash(ctx, root, cycle):
+  """One crash cycle's data from every node: a shared directory of empty
+  files (a create storm), and per node fsynced files plus files written
+  and closed but never fsynced (their RAM-tier pages are lost by the
+  crash). Returns {relpath: (size, seed)} of the fsynced files."""
+  big = f'{root}/big{cycle}'
+  ctx.ok(0, 'mkdir', path=big)
+  ctx.each(lambda i: ctx.ok(i, 'meta_storm', dirpath=big,
+                            prefix=f'c{cycle}n{i}p', count=150, procs=4,
+                            mode='create', timeout=900))
+
+  def files(i):
+    rng = random.Random(f'crash-read-{cycle}-{i}')
+    d = f'{root}/c{cycle}n{i}'
+    ctx.ok(i, 'mkdir', path=d)
+    synced = {}
+    for k in range(24):
+      size = rng.choice([1, 4096, 65536 + 3, MiB, 3 * MiB + 11, 6 * MiB])
+      seed = cycle * 100000 + i * 1000 + k
+      ctx.ok(i, 'write_file', path=f'{d}/s{k}', size=size, seed=seed,
+             fsync=True, timeout=300)
+      synced[f'c{cycle}n{i}/s{k}'] = (size, seed)
+    # Never fsynced: a separate interpreter, so the agent's write-back
+    # fsync-on-close does not apply.
+    sizes = [rng.choice([4096, MiB + 5, 4 * MiB, 8 * MiB]) for _ in range(24)]
+    r = ctx.ok(i, 'sh', cmd=f'python3 -c "import os\n'
+                        f'for k, n in enumerate({sizes!r}):\n'
+                        f'  open(os.path.join({d!r}, \'u%d\' % k), \'wb\')'
+                        f'.write(os.urandom(n))"', timeout=600)
+    ctx.check(r['rc'] == 0, f'node{i} unsynced writes: {r["err"][-300:]}')
+    return synced
+  out = {}
+  for s in ctx.each(files):
+    out.update(s)
+  for i in range(len(ctx.hosts)):
+    ctx.ok(i, 'sh', cmd=f'python3 -c "import os; '
+                        f'[os.fsync(os.open(d, os.O_RDONLY)) for d, _, _ in '
+                        f'os.walk({root!r})]"', timeout=600)
+  return out
+
+
+@test('crash_restart_read_storm', 'fault', min_nodes=2, redeploy_after=True,
+      timeout=5400)
+def t_crash_restart_read_storm(ctx):
+  """#1321: three whole-cluster SIGKILLs, each after a create storm into a
+  shared directory and a mix of fsynced and never-fsynced files. After each
+  restart every node reads every file under the root to its end at once:
+  no read may hang (a lost never-fsynced page is an error or zeros, never
+  a wait without end), and every fsynced file reads back byte-exact."""
+  root = ctx.p('crs')
+  ctx.ok(0, 'mkdir', path=root)
+  synced = {}
+  errs = 0
+  for cycle in range(3):
+    synced.update(_fill_for_crash(ctx, root, cycle))
+    restart_cluster(ctx, crash=True)
+    rs = ctx.all_nodes('read_tree', root=root, timeout=600)
+    for i, r in enumerate(rs):
+      ctx.check(r.get('ok'), f'cycle {cycle} node{i} read_tree: '
+                             f'{r.get("err")}')
+      errs += r['ret']['nerrs']
+      if r['ret']['nerrs']:
+        ctx.note(f'cycle {cycle} node{i}: {r["ret"]["nerrs"]} read errors, '
+                 f'e.g. {r["ret"]["errs"][:3]}')
+    bad = []
+    for rel, (size, seed) in sorted(synced.items()):
+      i = random.Random(rel).randrange(len(ctx.hosts))
+      r = ctx.call(i, 'verify_file', path=f'{root}/{rel}', size=size,
+                   seed=seed, timeout=OP_DEADLINE)
+      if not r.get('ok') or not r['ret']['ok']:
+        bad.append((rel, i, r.get('err') or r.get('ret')))
+    ctx.check(not bad, f'cycle {cycle}: {len(bad)} fsynced files wrong '
+                       f'after restart, e.g. {bad[:4]}')
+  ctx.metrics['read_errors'] = errs
+
+
 @test('plain_start_keeps_data', 'fault', min_nodes=1, redeploy_after=True,
       timeout=3600)
 def t_plain_start(ctx):
@@ -294,7 +371,8 @@ def t_fresh_start(ctx):
 
 
 @test('node_loss_survivors_bounded', 'fault', min_nodes=2,
-      redeploy_after=True, timeout=3600)
+      redeploy_after=True, timeout=3600,
+      needs_replication=True)
 def t_node_loss(ctx):
   """SIGKILL one node's daemon.  Survivors: no op may hang (all return
   within OP_DEADLINE), their own new I/O keeps working; after the node
@@ -362,7 +440,8 @@ def t_node_loss(ctx):
 
 
 @test('node_kill_during_io', 'fault', min_nodes=2, redeploy_after=True,
-      timeout=3600)
+      timeout=3600,
+      needs_replication=True)
 def t_kill_during_io(ctx):
   """Every node streams fsync'd writes; one node is SIGKILLed mid-stream.
   Survivors' ops must return within OP_DEADLINE; after restart every write
@@ -420,6 +499,285 @@ def t_kill_during_io(ctx):
                       f'after node loss + rejoin, e.g. {lost[:3]}')
 
 
+@test('fsync_after_page_owner_killed', 'fault', min_nodes=2,
+      redeploy_after=True, timeout=1800)
+def t_fsync_after_owner_kill(ctx):
+  """#1494: node0 writes a file whose pages hash over every node and does
+  not fsync; the last node is SIGKILLed with its share of the pages only in
+  its write-back cache. node0's fsync then reaches only the survivors: it
+  must fail with EIO, and if it reports success instead, every byte must
+  read back once the node is back. The loss is reported once per open
+  handle (#1562): what is written through them after the rejoin, and a new
+  file, must sync cleanly and read back."""
+  import errno
+  n = len(ctx.hosts)
+  vh = ctx.hosts[n - 1]
+  size = 32 * MiB  # 1 MiB pages: every node owns some
+  path = ctx.p('unsynced')
+  h = ctx.ok(0, 'open', path=path, flags='wct')
+  h2 = ctx.ok(0, 'open', path=path, flags='w')
+  ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=11, timeout=600)
+  ctx.cl.kill_fuse(vh)
+  ctx.cl.kill_runtime(vh)
+  r = ctx.call(0, 'fsync', h=h, timeout=600)
+  synced = bool(r.get('ok'))
+  ctx.metrics['fsync'] = 'ok' if synced else r.get('err')
+  ctx.cl.start_runtime(vh)
+  ctx.check(ctx.cl.runtime_up(vh), f'{vh} runtime did not restart')
+  time.sleep(3)
+  ctx.check(ctx.cl.mount(vh), f'{vh} remount failed')
+  ctx.cl.agents.pop(vh, None)
+  time.sleep(2)
+  ctx.check(synced or r.get('errno') == errno.EIO,
+            f'fsync after node{n - 1} died: {r.get("err")}; expected EIO')
+  if synced:
+    v = ctx.ok(n - 1, 'verify_file', path=path, size=size, seed=11,
+               timeout=600)
+    ctx.check(v['ok'], f'fsync succeeded after node{n - 1} died holding '
+                       f'unsynced pages, and they are gone: {v}')
+  else:
+    r2 = ctx.call(0, 'fsync', h=h2, timeout=600)
+    ctx.check(r2.get('errno') == errno.EIO, f'the other open handle was not '
+              f'told of the loss: {r2}')
+  ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=13, timeout=600)
+  for x in (h, h2):
+    ctx.ok(0, 'fsync', h=x, timeout=600)
+    ctx.ok(0, 'close', h=x)
+  v = ctx.ok(n - 1, 'verify_file', path=path, size=size, seed=13,
+             timeout=600)
+  ctx.check(v['ok'], f'file rewritten and fsynced after the rejoin: {v}')
+  after = ctx.p('after_rejoin')
+  ctx.ok(0, 'write_file', path=after, size=size, seed=12, fsync=True,
+         timeout=600)
+  v = ctx.ok(n - 1, 'verify_file', path=after, size=size, seed=12,
+             timeout=600)
+  ctx.check(v['ok'], f'file fsynced after the rejoin: {v}')
+
+
+@test('fsync_after_page_owner_restarted', 'fault', min_nodes=2,
+      redeploy_after=True, timeout=1800)
+def t_fsync_after_owner_restart(ctx):
+  """A page owner dies and is back before any peer declares it dead. node0
+  hands a file's bytes (pages on every node) to the owners without fsync;
+  the last node is SIGKILLed and restarted at once. node0's fsync must fail
+  with EIO, or every byte must read back: peers saw only a new process
+  answer, recorded no loss, and fsync reported the lost pages durable
+  (#1561). The fsync is sent while the node is still starting, so that its
+  own sync is what first meets the new process. A file with nothing
+  unsynced is not told of a loss; each handle open at the loss is told
+  once, and the next write and fsync succeed (#1562)."""
+  import errno
+  n = len(ctx.hosts)
+  v = n - 1
+  vh = ctx.hosts[v]
+  size = 32 * MiB  # 1 MiB pages: every node owns some
+  path = ctx.p('fastrestart')
+  clean = ctx.p('clean')
+  ctx.ok(0, 'write_file', path=clean, size=8 * MiB, seed=30, fsync=True,
+         timeout=600)
+  hc = ctx.ok(0, 'open', path=clean, flags='w')
+  h = ctx.ok(0, 'open', path=path, flags='wct')
+  h2 = ctx.ok(0, 'open', path=path, flags='w')
+  ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=31, timeout=600)
+  ctx.ok(0, 'push_dirty', h=h, timeout=600)
+  mark = _log_size(ctx, ctx.hosts[0])
+  ctx.cl.kill_fuse(vh)
+  ctx.cl.kill_runtime(vh)
+  ctx.cl.start_runtime(vh)
+  r = ctx.call(0, 'fsync', h=h, timeout=600)
+  rc = ctx.call(0, 'fsync', h=hc, timeout=600)
+  ctx.check(ctx.cl.runtime_up(vh), f'{vh} runtime did not restart')
+  synced = bool(r.get('ok'))
+  ctx.metrics['fsync'] = 'ok' if synced else r.get('err')
+  ctx.metrics['declared_dead'] = _await_log(
+      ctx, ctx.hosts[0], rf'Node {v} \(.*marked as DEAD', mark, 1)
+  ctx.check(ctx.cl.mount(vh), f'{vh} remount failed')
+  ctx.cl.agents.pop(vh, None)
+  time.sleep(2)
+  ctx.check(synced or r.get('errno') == errno.EIO,
+            f'fsync after node{v} restarted: {r.get("err")}; expected EIO')
+  ctx.check(rc.get('ok'), f'fsync of a file with nothing unsynced failed: '
+                          f'{rc.get("err")}')
+  if synced:
+    got = ctx.ok(0, 'verify_file', path=path, size=size, seed=31,
+                 timeout=600)
+    ctx.check(got['ok'], f'fsync succeeded though node{v} restarted holding '
+                         f'unsynced pages, and they are gone: {got}')
+  else:
+    r2 = ctx.call(0, 'fsync', h=h2, timeout=600)
+    ctx.check(r2.get('errno') == errno.EIO, f'the other open handle was not '
+              f'told of the loss: {r2}')
+  ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=32, timeout=600)
+  for x in (h, h2, hc):
+    ctx.ok(0, 'fsync', h=x, timeout=600)
+    ctx.ok(0, 'close', h=x)
+  got = ctx.ok(v, 'verify_file', path=path, size=size, seed=32, timeout=600)
+  ctx.check(got['ok'], f'file rewritten and fsynced after the restart: {got}')
+
+
+def _create_storm(ctx, dirs, secs, tag, fsync_every=0, synced=None):
+  """Survivor nodes create empty files round-robin over `dirs` for `secs`.
+  With fsync_every > 0 every fsync_every-th create is fsynced, and the
+  acknowledged fsynced paths go into synced (a set).
+  Returns ({writer: [path, ...]} of acknowledged creates, [hangs])."""
+  stop_at = time.time() + secs
+  hangs = []
+
+  def writer(i):
+    mine, k = [], 0
+    while time.time() < stop_at:
+      p = ctx.p(dirs[k % len(dirs)], f'{tag}{i}_{k}')
+      sync = fsync_every > 0 and k % fsync_every == fsync_every - 1
+      r = ctx.a(i).call('write_file', timeout=OP_DEADLINE, path=p, size=0,
+                        seed=0, fsync=sync)
+      if r.get('hang') or r.get('agent_dead'):
+        hangs.append((i, p))
+        return mine
+      if r['ok']:
+        mine.append(p)
+        if sync and synced is not None:
+          synced.add(p)
+      k += 1
+    return mine
+  return writer, hangs
+
+
+def _prefix_violations(acked, missing, synced):
+  """For a backend whose durability is the journal's (single_fs, single.md
+  7.2/7.4): what a crash may NOT have lost. Each writer's creates are
+  acknowledged in order, so the survivors must be a prefix of them (no
+  create missing while a later one of the same writer survived), and no
+  create at or before that writer's last fsynced one may be missing.
+  @param acked [[path, ...] per writer] in acknowledgement order
+  @param missing paths not listed after the crash
+  @param synced acknowledged paths whose create was fsynced
+  @return [(path, why), ...] the violations
+  """
+  miss = set(missing)
+  bad = []
+  for mine in acked:
+    first_miss = next((j for j, p in enumerate(mine) if p in miss), None)
+    if first_miss is None:
+      continue
+    bad += [(p, 'survived after a lost create')
+            for p in mine[first_miss:] if p not in miss]
+    last_sync = max((j for j, p in enumerate(mine) if p in synced),
+                    default=-1)
+    bad += [(p, 'lost at or before an fsynced create')
+            for p in mine[:last_sync + 1] if p in miss]
+  return bad
+
+
+def _missing_creates(ctx, reader, dirs, acked):
+  """Acknowledged creates a listing from node `reader` does not show."""
+  have = set()
+  for d in dirs:
+    r = ctx.call(reader, 'listdir', path=ctx.p(d))
+    if r['ok']:
+      have.update(os.path.join(ctx.p(d), x) for x in r['ret'])
+  return [p for ps in acked for p in ps if p not in have]
+
+
+@test('create_storm_home_loss', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=3600, needs_replication=True)
+def t_create_storm_home_loss(ctx):
+  """A create storm runs while (1) the last node is killed and restarted,
+  then (2) the node it is successor of is killed: every acknowledged create
+  must still be listed, by the stand-in during the outage (from the
+  replicated copy of the block's blob) and after the restart."""
+  n = len(ctx.hosts)
+  first, second = n - 1, n - 2  # first is the successor of second
+  dirs = [f'd{j}' for j in range(4 * n)]  # blocks on every home
+  for d in dirs:
+    ctx.ok(0, 'makedirs', path=ctx.p(d))
+  acked = []
+  for victim, tag in ((first, 'a'), (second, 'b')):
+    vh = ctx.hosts[victim]
+    writers = [i for i in range(n) if i != victim]
+    w, hangs = _create_storm(ctx, dirs, 25, tag)
+
+    def killer(_, vh=vh):
+      time.sleep(8)
+      ctx.cl.kill_fuse(vh)
+      ctx.cl.kill_runtime(vh)
+      return []
+    outs = parallel(lambda f: f[0](f[1]),
+                    [(w, i) for i in writers] + [(killer, 0)])
+    for o in outs[:-1]:
+      if isinstance(o, Exception):
+        raise o
+      acked.append(o)
+    ctx.check(not hangs, f'creates hung after {vh} died: {hangs[:3]}')
+    reader = writers[0]
+    miss = _missing_creates(ctx, reader, dirs, acked)
+    ctx.check(not miss, f'{len(miss)} acknowledged creates missing while '
+                        f'{vh} is down, e.g. {miss[:3]}')
+    ctx.cl.start_runtime(vh)
+    ctx.check(ctx.cl.runtime_up(vh), f'{vh} restart')
+    time.sleep(3)
+    ctx.check(ctx.cl.mount(vh), f'{vh} remount')
+    ctx.cl.agents.pop(vh, None)
+    time.sleep(2)
+  ctx.metrics['acked_creates'] = sum(len(a) for a in acked)
+  for reader in range(n):
+    miss = _missing_creates(ctx, reader, dirs, acked)
+    ctx.check(not miss, f'{len(miss)} acknowledged creates missing on node '
+                        f'{reader} after both restarts, e.g. {miss[:3]}')
+
+
+@test('create_storm_crash_all', 'fault', min_nodes=1, redeploy_after=True,
+      timeout=3600)
+def t_create_storm_crash_all(ctx):
+  """Every node creates files in shared directories; every daemon and FUSE
+  client is SIGKILLed mid-storm. After the restart every create that was
+  acknowledged must be listed on every node (#1488: directory blocks are
+  logged as layout tails, so replay rebuilds them from tail records).
+
+  single_fs acknowledges a create before its journal record is durable
+  (single.md 7.2, 7.4): a kill may lose the newest unsynced creates. There
+  every 25th create is fsynced, and the check is the durable prefix: per
+  writer, the survivors are a prefix of its acknowledged creates and reach
+  at least its last fsynced one (#1549)."""
+  n = len(ctx.hosts)
+  dirs = [f'd{j}' for j in range(4 * n)]  # blocks on every home
+  for d in dirs:
+    ctx.ok(0, 'makedirs', path=ctx.p(d))
+  prefix = ctx.cl.fs_backend in ('single_fs', 'shm_single')
+  synced = set()
+  w, _ = _create_storm(ctx, dirs, 20, 's', fsync_every=25 if prefix else 0,
+                       synced=synced)
+
+  def killer(_):
+    time.sleep(10)
+    parallel(lambda h: ctx.cl.kill_fuse(h), ctx.cl.hosts)
+    parallel(lambda h: ctx.cl.kill_runtime(h), ctx.cl.hosts)
+    return []
+  outs = parallel(lambda f: f[0](f[1]),
+                  [(w, i) for i in range(n)] + [(killer, 0)])
+  acked = []
+  for o in outs[:-1]:
+    if isinstance(o, Exception):
+      raise o
+    acked.append(o)
+  ctx.metrics['acked_creates'] = sum(len(a) for a in acked)
+  ctx.check(ctx.metrics['acked_creates'] > 0, 'no create was acknowledged')
+  if prefix:
+    ctx.metrics['fsynced_creates'] = len(synced)
+    ctx.check(synced, 'no fsynced create was acknowledged')
+  restart_cluster(ctx, crash=True)
+  for reader in range(n):
+    miss = _missing_creates(ctx, reader, dirs, acked)
+    if not prefix:
+      ctx.check(not miss, f'{len(miss)} acknowledged creates missing on '
+                          f'node {reader} after the crash, e.g. {miss[:3]}')
+      continue
+    ctx.metrics[f'lost_unsynced_node{reader}'] = len(miss)
+    bad = _prefix_violations(acked, miss, synced)
+    ctx.check(not bad, f'{len(bad)} creates outside the durable prefix on '
+                       f'node {reader} after the crash ({len(miss)} lost), '
+                       f'e.g. {bad[:3]}')
+
+
 @test('fuse_client_crash', 'fault', min_nodes=1, redeploy_after=True,
       timeout=1800)
 def t_fuse_crash(ctx):
@@ -454,7 +812,8 @@ def t_fuse_crash(ctx):
 
 
 @test('chaos_cycles', 'fault', min_nodes=2, redeploy_after=True,
-      timeout=5400)
+      timeout=5400,
+      needs_replication=True)
 def t_chaos(ctx):
   """5 rounds: write a batch from every node, then crash a random node
   (daemon or FUSE) and recover it; all acknowledged data must survive
@@ -484,7 +843,8 @@ def t_chaos(ctx):
 
 
 @test('any_node_loss_bounded', 'fault', min_nodes=2, redeploy_after=True,
-      timeout=3600)
+      timeout=3600,
+      needs_replication=True)
 def t_node_loss_partial(ctx):
   """SIGKILL one node (one owning no ancestor of the dataset root).  The
   namespace is hash-sharded, so only the entries and inodes that node owns
@@ -592,19 +952,94 @@ def inode_home(ctx, i, path):
   return None
 
 
+def _fsync_covered(acked, synced, failed):
+  """Appends an fsync promised durable: those whose first fsync after them
+  (by sequence) succeeded.
+
+  @param acked set of acknowledged append sequence numbers
+  @param synced [[last seq covered, wall time], ...] of successful fsyncs
+  @param failed [[last seq covered, error], ...] of failed fsyncs
+  @return the subset of acked that must survive
+  """
+  events = sorted([(k, True) for k, _ in synced] +
+                  [(k, False) for k, _ in failed])
+  out, j = set(), 0
+  for k in sorted(acked):
+    while j < len(events) and events[j][0] < k:
+      j += 1
+    if j < len(events) and events[j][1]:
+      out.add(k)
+  return out
+
+
+def _loss_report(ctx, path, victim, rets, durable, t_kill):
+  """Record in the metrics which appends are gone and why they should not be:
+  for each run of lost durable appends, when they were acknowledged and when
+  the fsync that covered them returned (seconds from the kill); and for each
+  zero-filled range, the page it is in and that page's owner.
+
+  @param path the append_records file
+  @param victim the node that was killed
+  @param rets {writer: append_records result}
+  @param durable {writer: set of seqs an fsync covered}
+  @param t_kill wall time of the kill
+  """
+  n = len(ctx.hosts)
+  ino = ctx.ok(0, 'stat', path=path)['ino']
+  scan = ctx.ok(0, 'scan_records', timeout=600, path=path)
+  ctx.metrics['victim'] = victim
+  ctx.metrics['page_owners'] = [
+      page_owner(ino, k, n)
+      for k in range(min(8, (scan['size'] + MiB - 1) // MiB))]
+  ctx.metrics['size'] = scan['size']
+  ctx.metrics['zero_runs'] = [
+      [a, b, a // MiB, page_owner(ino, a // MiB, n)]
+      for a, b in scan['zero_runs']]
+  for i, ret in rets.items():
+    lost = sorted(durable[i] - set(scan['by_writer'].get(str(i), [])))
+    runs = []
+    for k in lost:
+      if runs and runs[-1][1] == k - 1:
+        runs[-1][1] = k
+      else:
+        runs.append([k, k])
+    at = ret['done_at']
+    ctx.metrics[f'node{i}_lost'] = [
+        {'seqs': [a, b],
+         'acked_at': [round(at[a] - t_kill, 2), round(at[b] - t_kill, 2)],
+         'fsync_at': next((round(ts - t_kill, 2)
+                           for k, ts in ret['synced'] if k >= b), None)}
+        for a, b in runs[:5]]
+    ctx.metrics[f'node{i}_fsyncs_near_kill'] = [
+        [k, round(ts - t_kill, 2)] for k, ts in ret['synced']
+        if -2 < ts - t_kill < 40][:12]
+    ctx.metrics[f'node{i}_fsync_fails'] = ret['fsync_fails'][:5]
+
+
 @test('append_home_restart', 'fault', min_nodes=2, redeploy_after=True,
       timeout=1800)
 def t_append_home_restart(ctx):
-  """Writers keep O_APPENDing (fsync every 500 records) to a file while its
+  """Writers keep O_APPENDing (fsync every 100 records) to a file while its
   home -- which owns its size and merges its appends -- is SIGKILLed and
-  restarted. Every append fsync'd before the crash survives exactly once, in
-  its writer's order; appends not yet fsync'd may be lost (as POSIX allows),
-  never duplicated or garbled, and writers carry on after the restart."""
+  restarted. Every append an fsync reported durable -- before the crash or
+  after it -- survives exactly once, in its writer's order; appends whose
+  fsync failed or never came may be lost (as POSIX allows), never duplicated
+  or garbled, and writers carry on after the restart: an fsync of appends
+  made after the restart succeeds (#1440)."""
   import threading
   n = len(ctx.hosts)
-  p = ctx.p('journal')
-  ctx.ok(0, 'write_file', path=p, size=0, seed=0)
-  home = inode_home(ctx, 0, p)
+  # A file whose first page is owned by its own home, so that the kill takes
+  # unsynced bytes with it. The first file of a fresh deploy has that at 3
+  # nodes for two homes of three and at 4 nodes for none, so the same loss
+  # failed the test at 3 nodes and never at 4 (#1561).
+  for k in range(32):
+    p = ctx.p(f'journal{k}')
+    ctx.ok(0, 'write_file', path=p, size=0, seed=0)
+    home = inode_home(ctx, 0, p)
+    if home is None or page_owner(ctx.ok(0, 'stat', path=p)['ino'], 0,
+                                  n) == home:
+      break
+  ctx.metrics['file'] = os.path.basename(p)
   victim = home
   if home is None or home >= n:
     victim = n - 1
@@ -620,7 +1055,8 @@ def t_append_home_restart(ctx):
     # below then failed by construction (4 of 6 runs without any fix,
     # ab_append). More fsyncs also bound more records as durable pre-kill.
     res[i] = ctx.a(i).call('append_records', timeout=600, path=p, writer=i,
-                           count=10 ** 7, max_secs=45, fsync_every=100)
+                           count=10 ** 7, max_secs=60, fsync_every=100,
+                           times=True)
   ts = [threading.Thread(target=app, args=(i,)) for i in writers]
   for t in ts:
     t.start()
@@ -632,45 +1068,231 @@ def t_append_home_restart(ctx):
   t_kill = time.time()
   ctx.cl.kill_fuse(vh)
   ctx.cl.kill_runtime(vh)
+  t_dead = time.time()
   time.sleep(5)
   ctx.cl.start_runtime(vh)
   ctx.check(ctx.cl.runtime_up(vh), f'{vh} runtime did not restart')
   time.sleep(3)
   ctx.check(ctx.cl.mount(vh), f'{vh} remount failed')
   ctx.cl.agents.pop(vh, None)
+  t_back = time.time()
   for t in ts:
     t.join()
+  ctx.metrics['t_dead'] = round(t_dead - t_kill, 2)
+  ctx.metrics['t_back'] = round(t_back - t_kill, 2)
   durable, maybe = {}, {}
+  unrecovered = []
   for i in writers:
     r = res.get(i) or {}
     ctx.check(r.get('ok'), f'node{i} writer: {r.get("err") or r}')
     ret = r.get('ret') or {}
     acked = runs_to_set(ret.get('acked', []))
-    # fsyncs that completed a clear second before the kill (node clocks agree
-    # to NTP precision) bound what must survive.
-    upto = max([k for k, ts_ in ret.get('synced', []) if ts_ < t_kill - 1.0],
-               default=-1)
-    durable[i] = {k for k in acked if k <= upto}
+    # What must survive: every append whose first fsync after it succeeded
+    # -- before the kill or after it. An fsync that returns 0 once the home
+    # is gone claims the window it closes is durable (#1440: the restarted
+    # home's lost appends must turn that fsync into EIO, and a window opened
+    # after the restart must not). A failed fsync's window may be lost.
+    durable[i] = _fsync_covered(acked, ret.get('synced', []),
+                                ret.get('fsync_fails', []))
     top = max(acked) if acked else -1
     maybe[i] = set(range(0, top + 1)) - durable[i]
     ctx.metrics[f'node{i}_acked'] = len(acked)
-    ctx.metrics[f'node{i}_durable_before_kill'] = len(durable[i])
+    ctx.metrics[f'node{i}_durable'] = len(durable[i])
     ctx.metrics[f'node{i}_failed'] = ret.get('nfail', 0)
+    # When each failed write started and how long it took, relative to the
+    # kill, and the slowest write: tells a write that blocked through the
+    # outage from one that failed after the home was back.
+    ctx.metrics[f'node{i}_fails'] = [
+        [f[0], f[1], round(f[2] - t_kill, 2), f[3]] if len(f) >= 4 else f
+        for f in ret.get('fails', [])[:5]]
+    mw = ret.get('max_write_s') or [-1, 0.0, t_kill]
+    ctx.metrics[f'node{i}_slowest_write'] = [mw[0], round(mw[1], 2),
+                                             round(mw[2] - t_kill, 2)]
+    ctx.metrics[f'node{i}_writer_end'] = round(
+        (ret.get('t_end') or t_kill) - t_kill, 2)
     # The writer recovers: after its last error (a write or fsync that hit
     # the outage) at least one fsync succeeds.
-    last_err = max([k for k, _ in ret.get('fails', [])] +
+    last_err = max([f[0] for f in ret.get('fails', [])] +
                    [k for k, _ in ret.get('fsync_fails', [])], default=-1)
     ok_after = [k for k, _ in ret.get('synced', []) if k > last_err]
     ctx.metrics[f'node{i}_fsync_failed'] = len(ret.get('fsync_fails', []))
-    ctx.check(ok_after, f'node{i}: no fsync succeeded after its last error '
-                        f'(seq {last_err}); fsync errors '
-                        f'{ret.get("fsync_fails", [])[:5]}')
+    if not ok_after:
+      unrecovered.append(f'node{i}: no fsync succeeded after its last error '
+                         f'(seq {last_err}); fsync errors '
+                         f'{ret.get("fsync_fails", [])[:5]}')
+    # And the writer is not wedged: with the home back (the window runs
+    # ~30 s past the remount), its appends go on and an fsync succeeds --
+    # a write held through the outage that then failed at the end of the
+    # window was the #1464 failure.
+    if not [k for k, ts_ in ret.get('synced', []) if ts_ > t_back + 5.0]:
+      unrecovered.append(f'node{i}: no fsync succeeded in the '
+                         f'{round(ret.get("t_end", t_back) - t_back, 1)} s '
+                         f'after the home was back')
+  _loss_report(ctx, p, victim, {i: res[i]['ret'] for i in writers}, durable,
+               t_kill)
+  # Every writer's metrics first, then the verdict.
+  ctx.check(not unrecovered, '; '.join(unrecovered))
   for i in writers + [victim]:
     check_records(ctx, i, p, durable, maybe, zeros_ok=True)
 
 
-@test('data_available_while_page_owner_down', 'fault', min_nodes=3,
+def _await_log(ctx, host, pattern, after, timeout):
+  """Wait until `host`'s runtime log has a line matching `pattern` past byte
+  offset `after`. Returns True if it appeared within `timeout` seconds."""
+  path = ctx.cl.log_path(host, 'runtime')
+  rx = re.compile(pattern)
+  t0 = time.time()
+  while time.time() - t0 < timeout:
+    try:
+      with open(path, 'rb') as f:
+        f.seek(after)
+        if rx.search(f.read().decode(errors='replace')):
+          return True
+    except OSError:
+      pass
+    time.sleep(1)
+  return False
+
+
+def _log_size(ctx, host):
+  """Current byte size of `host`'s runtime log (0 if absent)."""
+  try:
+    return os.path.getsize(ctx.cl.log_path(host, 'runtime'))
+  except OSError:
+    return 0
+
+
+@test('fsync_after_false_death', 'fault', min_nodes=2, redeploy_after=True,
+      timeout=1800)
+def t_fsync_after_false_death(ctx):
+  """#1440: a node declared dead that was never down lost nothing. node w
+  writes a file whose pages hash over every node and does not fsync; w
+  then loses contact with the file's home v (the hook cuts both
+  directions) until it declares v dead, and the cut heals so v answers w's
+  probe and REJOINS under the same incarnation -- its process never died.
+  w's fsync after that must succeed (no byte was lost), and every byte must
+  read back from every node. A death verdict that outlives the rejoin made
+  that fsync EIO: the window opened before v was last heard from."""
+  n = len(ctx.hosts)
+  path = ctx.p('falsedeath')
+  size = 32 * MiB  # 1 MiB pages: every node owns some, so the sync meets c
+  ctx.ok(0, 'write_file', path=path, size=0, seed=0)
+  v = inode_home(ctx, 0, path)
+  if v is None or v >= n:
+    raise TestUnsupported(f'inode number does not carry the home ({v})')
+  w = c = [i for i in range(n) if i != v][0]
+  ctx.note(f'file homed on node{v}: writer node{w} cut off from it')
+  h = ctx.ok(w, 'open', path=path, flags='w')
+  ctx.ok(w, 'fpwrite', h=h, off=0, length=size, seed=21, timeout=600)
+  # Hand the bytes to the daemon now (a writeback cache would hold them in
+  # the kernel until the fsync, opening the window after the rejoin).
+  ctx.ok(w, 'push_dirty', h=h, timeout=600)
+  vh, ch = ctx.hosts[v], ctx.hosts[c]
+  marks = {ch: _log_size(ctx, ch), vh: _log_size(ctx, vh)}
+  t0 = time.time()
+  ctx.cl.partition(ch, [v])
+  ctx.cl.partition(vh, [c])
+  try:
+    dead = _await_log(ctx, ch, rf'Node {v} \(.*marked as DEAD', marks[ch],
+                      120)
+    ctx.metrics['declared_dead_s'] = round(time.time() - t0, 1)
+  finally:
+    ctx.cl.heal(ch)
+    ctx.cl.heal(vh)
+  ctx.check(dead, f'node{c} never declared node{v} dead in 120 s')
+  # Both ends held the other dead (the cut is symmetric); wait until each
+  # has seen the other answer again -- a verdict still pending at the fsync
+  # is a death nobody has ruled out yet, and fails it.
+  for host, peer in ((ch, v), (vh, c)):
+    back = _await_log(ctx, host, rf'node {peer} answered an? (liveness |'
+                                 rf'indirect )?probe .{{1,4}} REJOINED',
+                      marks[host], 120)
+    ctx.check(back, f'{host} did not see node{peer} rejoin within 120 s of '
+                    f'the heal')
+  ctx.metrics['rejoined_s'] = round(time.time() - t0, 1)
+  # A rejoin alone settles nothing: each end withdraws its verdict only
+  # once the other's own process has stamped a message after it (#1440).
+  # Without the fix no such line is ever logged; go on after 60 s.
+  for host, peer in ((ch, v), (vh, c)):
+    _await_log(ctx, host, rf'node {peer} rejoined and its own process .* '
+                          rf'withdrawn', marks[host], 60)
+  ctx.metrics['settled_s'] = round(time.time() - t0, 1)
+  r = ctx.call(w, 'fsync', h=h, timeout=600)
+  ctx.metrics['fsync'] = 'ok' if r.get('ok') else r.get('err')
+  ctx.call(w, 'close', h=h)
+  ctx.check(r.get('ok'), f'fsync after node{v} was held dead by node{c} and '
+                         f'rejoined under the same process: {r.get("err")}; '
+                         f'no node died, so nothing was lost')
+  for i in range(n):
+    got = ctx.ok(i, 'verify_file', path=path, size=size, seed=21,
+                 timeout=600)
+    ctx.check(got['ok'], f'node{i} reading the file back: {got}')
+
+
+@test('fsync_after_held_dead_home_restarts', 'fault', min_nodes=2,
       redeploy_after=True, timeout=1800)
+def t_fsync_after_held_dead_home_restarts(ctx):
+  """#1440, the other direction: a death verdict about a process that really
+  died must never be withdrawn. node w writes a file whose pages hash over
+  every node, hands the bytes to its daemon and does not fsync; w is cut
+  off from the file's home v until it declares v dead; v is then SIGKILLed
+  and restarted while still cut off, and only then does the cut heal -- so
+  w meets the new process first through the rejoin. w's fsync must fail
+  with EIO (v's share of the unsynced pages died with it); if it reports
+  success instead, every byte must read back."""
+  import errno
+  n = len(ctx.hosts)
+  path = ctx.p('heldrestart')
+  size = 32 * MiB
+  ctx.ok(0, 'write_file', path=path, size=0, seed=0)
+  v = inode_home(ctx, 0, path)
+  if v is None or v >= n:
+    raise TestUnsupported(f'inode number does not carry the home ({v})')
+  w = [i for i in range(n) if i != v][0]
+  ctx.note(f'file homed on node{v}: writer node{w} cut off from it')
+  h = ctx.ok(w, 'open', path=path, flags='w')
+  ctx.ok(w, 'fpwrite', h=h, off=0, length=size, seed=23, timeout=600)
+  ctx.ok(w, 'push_dirty', h=h, timeout=600)
+  vh, wh = ctx.hosts[v], ctx.hosts[w]
+  mark = _log_size(ctx, wh)
+  ctx.cl.partition(wh, [v])
+  ctx.cl.partition(vh, [w])
+  try:
+    dead = _await_log(ctx, wh, rf'Node {v} \(.*marked as DEAD', mark, 120)
+    ctx.check(dead, f'node{w} never declared node{v} dead in 120 s')
+    ctx.cl.kill_fuse(vh)
+    ctx.cl.kill_runtime(vh)
+    ctx.cl.start_runtime(vh)
+    ctx.check(ctx.cl.runtime_up(vh), f'{vh} runtime did not restart')
+    ctx.cl.partition(vh, [w])  # the restarted daemon re-reads the hook
+    time.sleep(3)
+  finally:
+    ctx.cl.heal(wh)
+    ctx.cl.heal(vh)
+  back = _await_log(ctx, wh, rf'node {v} answered an? (liveness |indirect )?'
+                             rf'probe .{{1,4}} REJOINED', mark, 120)
+  ctx.check(back, f'node{v} did not rejoin node{w} within 120 s of the heal')
+  time.sleep(2)
+  r = ctx.call(w, 'fsync', h=h, timeout=600)
+  synced = bool(r.get('ok'))
+  ctx.metrics['fsync'] = 'ok' if synced else r.get('err')
+  ctx.call(w, 'close', h=h)
+  ctx.check(ctx.cl.mount(vh), f'{vh} remount failed')
+  ctx.cl.agents.pop(vh, None)
+  time.sleep(2)
+  ctx.check(synced or r.get('errno') == errno.EIO,
+            f'fsync after node{v} restarted while held dead: '
+            f'{r.get("err")}; expected EIO')
+  if synced:
+    got = ctx.ok(w, 'verify_file', path=path, size=size, seed=23,
+                 timeout=600)
+    ctx.check(got['ok'], f'fsync succeeded though node{v} died holding '
+                         f'unsynced pages, and they are gone: {got}')
+
+
+@test('data_available_while_page_owner_down', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1800,
+      needs_replication=True)
 def t_data_failover(ctx):
   """Files whose names and inodes live on survivors stay fully readable and
   writable while the node holding some of their pages is down (the
@@ -709,18 +1331,33 @@ def t_data_failover(ctx):
   vh = ctx.hosts[victim]
   ctx.cl.kill_fuse(vh)
   ctx.cl.kill_runtime(vh)
+  t_kill = time.time()
   time.sleep(3)
   survivors = [i for i in range(n) if i != victim]
   bad = []
+  slowest = (0.0, None)
   for i in survivors:
     for k, p in enumerate(files):
+      t0 = time.time()
       r = ctx.a(i).call('verify_file', timeout=OP_DEADLINE, path=p, size=size,
                         seed=100 + k)
+      dt = time.time() - t0
+      if dt > slowest[0]:
+        slowest = (dt, (i, p.rsplit('/', 1)[-1], round(t0 - t_kill, 1)))
       if not (r.get('ok') and r['ret']['ok']):
         bad.append((i, p, r.get('err') or r.get('ret')))
   ctx.metrics['unreadable_while_down'] = len(bad)
+  ctx.metrics['slowest_read_while_down_s'] = [round(slowest[0], 1),
+                                              slowest[1]]
   ctx.check(not bad, f'{len(bad)} reads failed while node{victim} was down, '
                      f'e.g. {bad[:2]}')
+  # Failover is bounded: the first reads of the dead owner's pages wait for
+  # the cluster to declare it dead (the probe silence), then go to the
+  # stand-in -- not for the network retry window on top (#1467: ~22 s).
+  bound = int(ctx.cl.env_for_runtime_probe_silence()) + 8
+  ctx.check(slowest[0] <= bound,
+            f'a read while node{victim} was down took {slowest[0]:.1f} s '
+            f'(bound {bound} s): {slowest[1]}')
   # Changes while it is down: new files and an overwrite.
   w = survivors[0]
   ctx.ok(w, 'write_file', path=files[0], size=size, seed=900, fsync=True)
@@ -746,8 +1383,9 @@ def t_data_failover(ctx):
                        f'returned, e.g. {stale[:2]}')
 
 
-@test('handoff_survives_successor_restart', 'fault', min_nodes=3,
-      redeploy_after=True, timeout=1800)
+@test('handoff_survives_successor_restart', 'fault', min_nodes=4,
+      redeploy_after=True, timeout=1800,
+      needs_replication=True)
 def t_handoff_successor_restart(ctx):
   """A node covering for a dead owner restarts before the owner returns:
   the changes it made meanwhile must still be handed back (the replication
@@ -776,7 +1414,7 @@ def t_handoff_successor_restart(ctx):
   # owner/successor pair clear of the path. A fixed name could leave none
   # (5 nodes) and the test then passed having tested nothing.
   root, pick = None, None
-  for k in range(64):
+  for k in range(4096):  # 4 nodes: about one name in 300 will do
     cand = ctx.p(f'hs{k}')
     pick = pick_for(cand)
     if pick is not None:
@@ -832,7 +1470,8 @@ def t_handoff_successor_restart(ctx):
 
 
 @test('restart_with_slow_handback_peers', 'fault', min_nodes=4,
-      redeploy_after=True, timeout=1200)
+      redeploy_after=True, timeout=1200,
+      needs_replication=True)
 def t_restart_slow_handback_peers(ctx):
   """A node returns while every peer answers its hand-back pull late (a
   test hook, CLIO_TEST_HANDOFF_PULL_DELAY_MS: alive, probed fine, slower
@@ -853,7 +1492,7 @@ def t_restart_slow_handback_peers(ctx):
                  (v + 1) % n != 0), None)
 
   root, pick = None, None
-  for k in range(64):
+  for k in range(4096):  # 4 nodes: about one name in 300 will do
     cand = ctx.p(f'fz{k}')
     pick = pick_for(cand)
     if pick is not None:
@@ -954,7 +1593,8 @@ def blob_info_notes(ctx, path, verdict):
 
 
 @test('truncate_during_failover', 'fault', min_nodes=2, redeploy_after=True,
-      timeout=1800)
+      timeout=1800,
+      needs_replication=True)
 def t_truncate_during_failover(ctx):
   """A file's home (which owns its size) is SIGKILLed; while it is down a
   survivor truncates the file (after failover takes the inode over) and
@@ -1050,7 +1690,8 @@ def t_truncate_during_failover(ctx):
 
 
 @test('open_handle_survives_home_loss', 'fault', min_nodes=2,
-      redeploy_after=True, timeout=1800)
+      redeploy_after=True, timeout=1800,
+      needs_replication=True)
 def t_open_handle_home_loss(ctx):
   """A process keeps a file open on one node while the file's home (which
   holds the open handle's state and the file's size) is SIGKILLed. Through
@@ -1141,3 +1782,47 @@ def t_xattrs_survive_crash(ctx):
   ctx.metrics['xattrs_lost'] = len(lost)
   ctx.check(not lost, f'{len(lost)} xattr reads wrong after a crash '
                       f'restart: {lost[:6]}')
+
+
+@test('kill_between_free_and_wal', 'fault', min_nodes=1, redeploy_after=True,
+      timeout=1800)
+def t_kill_between_free_and_wal(ctx):
+  """A daemon SIGKILLed right after a page delete freed its blocks (#1513)
+  must not replay the page onto them: files fsynced after the restart keep
+  their bytes once the stale file is deleted and its space reused."""
+  cl, r = ctx.cl, ctx.dir
+  size = 3 * MiB + 5
+  a, b, c = f'{r}/kbfw_a', f'{r}/kbfw_b', f'{r}/kbfw_c'
+  ctx.ok(0, 'write_file', path=a, size=size, seed=11, fsync=True)
+  # Data pages only: every backend names them "<page>" or "<ino>.<page>".
+  # Every node is armed: a page's owner may be any of them.
+  for h in cl.hosts:
+    cl.arm_kill_after_free(h, r'^([0-9]+[.])?[0-9]+$')
+  try:
+    # Truncating A deletes its pages; an owner dies inside the first one.
+    # Detached, not through the agent: the truncate cannot finish once its
+    # daemon is gone, and the restart below ends it.
+    sh(ctx.hosts[0], f'nohup timeout {OP_DEADLINE} truncate -s 0 {a} '
+                     '>/dev/null 2>&1 </dev/null &')
+    t0 = time.time()
+    while time.time() - t0 < 60 and all(cl.runtime_pid(h) for h in cl.hosts):
+      time.sleep(0.5)
+    ctx.check(not all(cl.runtime_pid(h) for h in cl.hosts),
+              'the kill-after-free hook never fired')
+  finally:
+    for h in cl.hosts:
+      cl.disarm_kill_after_free(h)
+  restart_cluster(ctx, crash=True)
+  ctx.ok(0, 'write_file', path=b, size=size, seed=33, fsync=True)
+  ctx.check(ctx.ok(0, 'verify_file', path=b, size=size, seed=33)['ok'],
+            'B wrong right after its fsync')
+  ctx.ok(0, 'unlink', path=a)
+  ctx.ok(0, 'write_file', path=c, size=size, seed=44, fsync=True)
+  # Read B and C back from storage, not from a RAM-tier copy: a clobbered
+  # durable copy only shows once the daemons restart.
+  restart_cluster(ctx, crash=True)
+  for p, s in ((b, 33), (c, 44)):
+    ctx.check(ctx.ok(0, 'verify_file', path=p, size=size, seed=s)['ok'],
+              f'{os.path.basename(p)} wrong after A was unlinked, C written '
+              'and the daemons restarted: a page of A was replayed onto '
+              'blocks that were freed and given to another file')

@@ -242,6 +242,7 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     clio::run::u64 bdevs_synced_ = 0;
     clio::run::u32 containers_ = 0;
     clio::run::u64 liveness_change_ns_ = 0;
+    clio::run::u64 liveness_age_ns_ = ~0ull;
   };
   /** One volatile copy this owner keeps (always the whole blob). */
   struct Entry {
@@ -321,6 +322,23 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   /** Delete a blob from volatile whether or not it is recorded here. */
   clio::run::TaskResume DropVolatile(TagId tag, std::string name);
   /**
+   * After a rejoin notice (a peer held this node dead), drop every CLEAN
+   * volatile copy kept here: while this node was cut off, failover routed
+   * writes for the blobs it owns to a stand-in's cache, so its own clean
+   * copies may be older than the stored blob. They refill from persistent
+   * on use. Dirty copies stay (they hold this owner's unflushed writes).
+   * Runs once per notice; concurrent callers wait for it.
+   */
+  clio::run::TaskResume DropCleanIfHeldDead();
+  /**
+   * Drop the clean copies this container keeps of blobs it no longer owns
+   * (#1435): a failover stand-in's copies once the owner is back. Dirty
+   * ones flush to the owner first (the flush round) and go on a later
+   * pass. Left in place, a later outage of the same owner would serve
+   * these old copies again. Called from the periodic flush.
+   */
+  clio::run::TaskResume DropOrphans();
+  /**
    * Flush and drop least-recently-used unlocked copies.
    * @param keep key never dropped (the blob being written)
    * @param n copies to drop at most
@@ -369,6 +387,14 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    */
   clio::run::TaskResume MakeRoom(std::string key, clio::run::u64 size,
                                  bool *bypass);
+  /**
+   * Test hook: once a peer has held this node dead, hold a fill for
+   * CLIO_TEST_CACHE_FILL_DELAY_MS (unset: no delay) between its read from
+   * persistent and its insert, so a hand-back can land in between (#1564).
+   * @param tag blob's tag
+   * @param name blob name
+   */
+  clio::run::TaskResume TestDelayFill(TagId tag, std::string name);
   /** Copy the whole persistent blob into volatile (lock held). */
   clio::run::TaskResume FillFromPersistent(TagId tag, std::string name,
                                            clio::run::u64 size,
@@ -469,6 +495,8 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * @param task the batch
    * @param done set true when the whole batch was absorbed here
    */
+  /** Count batch puts awaited past a failure (issue #1462). */
+  void NoteAbandonedPuts(size_t n);
   clio::run::TaskResume AbsorbBatchFast(
       clio::run::shared_ptr<core::MultiPutBlobTask> task, bool *done);
   /**
@@ -722,6 +750,12 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   clio::cte::core::Client flush_client_;  ///< where flushed ranges land
   std::mutex mu_;                         ///< guards entries_ / busy_
   std::unordered_map<std::string, Entry> entries_;
+  /** CLIO_IPC->HeldDeadSeq() last acted on (DropCleanIfHeldDead). */
+  std::atomic<clio::run::u64> seen_held_dead_{0};
+  /** A DropCleanIfHeldDead pass is running. */
+  std::atomic<bool> rejoin_dropping_{false};
+  /** A DropOrphans pass is running. */
+  std::atomic<bool> orphan_scan_{false};
   std::unordered_set<std::string> busy_;
   /** (tag major, tag minor): the key the dirty index groups copies by. */
   using TagKey = std::pair<clio::run::u32, clio::run::u32>;

@@ -43,7 +43,9 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -135,6 +137,29 @@ enum class TxnType : uint8_t {
   kBindName = 12,
   /** A name's binding was dropped (TxnCreateTag payload: name, its tag). */
   kUnbindName = 13,
+  /**
+   * A put changed only the END of a blob's block layout (issue #1488): the
+   * record holds the blocks from index first_ on, and replay keeps the
+   * replayed blob's first first_ blocks and replaces the rest. A small
+   * append to a blob of N blocks logs one or two blocks instead of N; a
+   * clio-fs directory block blob (one delta frame per commit) was logging
+   * ~110 blocks, ~9 KB, per create.
+   *
+   * Positional, not a delta: applying a record twice, or on a layout that a
+   * snapshot already brought past it, leaves the same result once the later
+   * records replay, so it is as safe as kExtendBlob around snapshots.
+   *
+   * An older runtime skips this type and would restore such a blob at its
+   * last full kExtendBlob layout: do not downgrade across a crash.
+   */
+  kExtendBlobTail = 14,
+  /**
+   * The newest versioned change of a tag name this container applied
+   * (TxnNameVersion, #1519): replay restores it, so a change older than
+   * it that is still in flight when the container restarts is dropped
+   * there as before the crash. An older runtime skips this type.
+   */
+  kNameVersion = 15,
 };
 
 /** A single block entry within TxnExtendBlob */
@@ -172,6 +197,22 @@ struct TxnExtendBlob {
   std::vector<TxnExtendBlobBlock> new_blocks_;
   /** Wall-clock ns of the content change (issue #796); 0 when the record
    *  only moves or restores the layout. Trailing, as in TxnCreateNewBlob. */
+  clio::run::u64 wall_ns_ = 0;
+};
+
+/** Payload: replace the blocks of a blob from index first_ on (#1488). */
+struct TxnExtendBlobTail {
+  clio::run::u32 tag_major_;
+  clio::run::u32 tag_minor_;
+  std::string blob_name_;
+  /** Blocks before this index are unchanged and not in the record. */
+  clio::run::u32 first_ = 0;
+  /** Bytes the first first_ blocks hold (what a replay that is missing some
+   *  of them counts as lost). */
+  clio::run::u64 prefix_bytes_ = 0;
+  /** The layout from index first_ to the end. */
+  std::vector<TxnExtendBlobBlock> blocks_;
+  /** Wall-clock ns of the content change (#796), as in TxnExtendBlob. */
   clio::run::u64 wall_ns_ = 0;
 };
 
@@ -238,6 +279,12 @@ struct TxnSetTagIdentity {
   std::vector<std::string> aliases_;
 };
 
+/** Payload: a tag name's newest applied version (TxnType::kNameVersion). */
+struct TxnNameVersion {
+  std::string name_;
+  clio::run::u64 ver_ = 0;
+};
+
 /** Payload: set or remove one key of a tag's xattr section (value unused
  *  for kDelTagXattr; an empty key there removes every key). */
 struct TxnTagXattr {
@@ -257,6 +304,7 @@ struct WalRecord {
   TxnType type_;
   clio::run::u64 seq_;
   std::vector<char> payload_;
+  int shard_ = -1; /**< replay's index of the shard file it came from */
 };
 
 /**
@@ -278,7 +326,14 @@ class TransactionLog {
  public:
   /** Format marker written as the first 4 bytes of every WAL shard file
    *  created by this (sequence-numbered) record format. */
-  static constexpr uint32_t kWalMagic = 0x57414C32;  // "WAL2"
+  static constexpr uint32_t kWalMagic = 0x57414C33;  // "WAL3"
+
+  /** Magic of the previous format: identical records, except that the raw
+   *  PoolQuery in kExtendBlob / kExtendReplica blocks is
+   *  PoolQuery::kLegacySize bytes (before the federation id was appended,
+   *  issue #270). Load() reads it and upgrades those payloads; an existing
+   *  WAL2 shard is migrated to WAL3 before anything is appended to it. */
+  static constexpr uint32_t kWalMagicV2 = 0x57414C32;  // "WAL2"
 
   TransactionLog() = default;
   ~TransactionLog() { Close(); }
@@ -288,6 +343,7 @@ class TransactionLog {
    *  left exactly as it is -- appending must never rewrite bytes a
    *  not-yet-replayed reader may still need. */
   void Open(const std::string &file_path, clio::run::u64 capacity_bytes) {
+    std::lock_guard<std::mutex> sl(sync_mu_);
     Configure(file_path, capacity_bytes);
     OpenFile();
   }
@@ -311,6 +367,7 @@ class TransactionLog {
    * either dropped or fully written.
    */
   void Activate() {
+    std::lock_guard<std::mutex> sl(sync_mu_);
     std::lock_guard<std::mutex> lk(mu_);
     if (!ofs_.is_open()) OpenFile();
   }
@@ -320,8 +377,9 @@ class TransactionLog {
    * Later records are dropped until Activate().
    */
   void Deactivate() {
+    std::lock_guard<std::mutex> sl(sync_mu_);
     std::lock_guard<std::mutex> lk(mu_);
-    Close();
+    CloseFile();
   }
 
   /** @return true while records are being written to the file */
@@ -339,11 +397,259 @@ class TransactionLog {
     std::error_code ec;
     const auto sz = fs::file_size(file_path_, ec);
     const bool is_new = ec || sz == 0;
+    if (!is_new && ReadFileMagic(file_path_) == kWalMagicV2) {
+      MigrateLegacyFile();
+    }
+    if (!is_new) CutBadTail();
     ofs_.open(file_path_, std::ios::binary | std::ios::app);
+    OpenSyncFd();
     if (is_new && ofs_.is_open()) {
       WriteMagic();
+      dirty_ = true;  // the new file's magic (and name) are not durable yet
     }
   }
+
+  /**
+   * Cut the shard back to its last good record before anything is appended
+   * (#1616). Records appended after a zeroed or torn tail would sit behind a
+   * record no load gets past, and the next restart would drop them all. The
+   * file as it was is copied to <shard>.bad.<offset> first, so nothing is
+   * destroyed, and the cut is reported at error level.
+   */
+  void CutBadTail() {
+    namespace fs = std::filesystem;
+    if (ReadFileMagic(file_path_) != kWalMagic) return;
+    LoadResult res = LoadChecked();
+    if (res.foreign || res.valid_end >= res.file_size) return;
+    ReportDropped(res);
+    const std::string kept =
+        file_path_ + ".bad." + std::to_string(res.valid_end);
+    std::error_code copy_ec, cut_ec;
+    fs::copy_file(file_path_, kept, fs::copy_options::overwrite_existing,
+                  copy_ec);
+    PruneBadCopies();
+    fs::resize_file(file_path_, res.valid_end, cut_ec);
+    if (cut_ec) {
+      HLOG(kError,
+           "TransactionLog: could not cut {} to {} bytes ({}); records "
+           "appended now are lost at the next restart",
+           file_path_, res.valid_end, cut_ec.message());
+      return;
+    }
+    FsyncPath(file_path_);
+    HLOG(kError, "TransactionLog: cut {} to {} bytes; the file as it was is {}",
+         file_path_, res.valid_end, copy_ec ? "not kept (copy failed)" : kept);
+  }
+
+  /** How many <shard>.bad.<offset> copies CutBadTail keeps per shard. */
+  static constexpr size_t kMaxBadCopies = 3;
+
+  /** Remove all but the newest kMaxBadCopies copies of this shard's cut
+   *  tails, so repeated cuts cannot fill the disk. */
+  void PruneBadCopies() const {
+    namespace fs = std::filesystem;
+    const fs::path shard(file_path_);
+    const std::string prefix = shard.filename().string() + ".bad.";
+    std::vector<std::pair<fs::file_time_type, fs::path>> copies;
+    std::error_code ec;
+    for (const auto &e : fs::directory_iterator(shard.parent_path(), ec)) {
+      const std::string name = e.path().filename().string();
+      if (name.compare(0, prefix.size(), prefix) != 0) continue;
+      std::error_code tec;
+      copies.emplace_back(fs::last_write_time(e.path(), tec), e.path());
+    }
+    if (copies.size() <= kMaxBadCopies) return;
+    std::sort(copies.begin(), copies.end(),
+              [](const auto &a, const auto &b) { return a.first > b.first; });
+    for (size_t i = kMaxBadCopies; i < copies.size(); ++i) {
+      std::error_code rec;
+      fs::remove(copies[i].second, rec);
+    }
+  }
+
+  /**
+   * Read the 4-byte format magic a shard file opens with.
+   * @param path shard file
+   * @return the magic, or 0 if the file is missing or shorter than 4 bytes
+   */
+  static uint32_t ReadFileMagic(const std::string &path) {
+    std::ifstream ifs(path, std::ios::binary);
+    uint32_t magic = 0;
+    if (!ifs.is_open()) return 0;
+    ifs.read(reinterpret_cast<char *>(&magic), sizeof(magic));
+    return ifs.good() ? magic : 0;
+  }
+
+  /**
+   * Rewrite a WAL2 shard as WAL3 (issue #270), so records appended after it
+   * share one format. Load() already upgrades every record it returns; they
+   * are written to a temp file under the current magic and durably renamed
+   * over the shard. On failure the shard is left as it was (and appending
+   * would then mix formats, so the error is loud).
+   */
+  void MigrateLegacyFile() {
+    const std::string tmp = file_path_ + ".v3tmp";
+    {
+      std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+      uint32_t magic = kWalMagic;
+      out.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
+      for (const auto &rec : Load()) {
+        WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_);
+      }
+    }
+    if (!DurableReplace(tmp, file_path_)) {
+      HLOG(kError,
+           "TransactionLog: could not migrate WAL2 shard {} to WAL3; new "
+           "records appended to it will not replay",
+           file_path_);
+      return;
+    }
+    HLOG(kInfo, "TransactionLog: migrated {} from WAL2 to WAL3", file_path_);
+  }
+
+  /**
+   * Upgrade one record of a WAL2 shard to the WAL3 payload layout: in
+   * kExtendBlob / kExtendReplica, every block's raw PoolQuery grows from
+   * PoolQuery::kLegacySize bytes to sizeof(PoolQuery). The appended bytes
+   * are the new trailing fields' defaults (no federation: all zero). Other
+   * record types are unchanged.
+   * @param type record type
+   * @param payload WAL2 payload
+   * @return the WAL3 payload (the input unchanged if it cannot be parsed:
+   *         replay then reports it as corrupt, as it would have before)
+   */
+  static std::vector<char> UpgradeLegacyPayload(TxnType type,
+                                                const std::vector<char> &payload) {
+    if (type != TxnType::kExtendBlob && type != TxnType::kExtendReplica) {
+      return payload;
+    }
+    constexpr size_t kOld = clio::run::PoolQuery::kLegacySize;
+    constexpr size_t kGrow = sizeof(clio::run::PoolQuery) - kOld;
+    try {
+      size_t off = 0;
+      ReadU32(payload, off);  // tag_major_
+      ReadU32(payload, off);  // tag_minor_
+      ReadString(payload, off);  // blob_name_
+      if (type == TxnType::kExtendReplica) {
+        ReadU32(payload, off);     // replica_
+        ReadString(payload, off);  // replica_name_
+        ReadFloat(payload, off);   // score_
+        ReadU32(payload, off);     // flags_
+        ReadU32(payload, off);     // transform_flags_
+        ReadFloat(payload, off);   // min_score_
+      }
+      const clio::run::u32 n = ReadCount(
+          payload, off, 2 * sizeof(clio::run::u32) + kOld +
+                            2 * sizeof(clio::run::u64));
+      std::vector<char> out(payload.begin(), payload.begin() + off);
+      out.reserve(payload.size() + n * kGrow);
+      for (clio::run::u32 i = 0; i < n; ++i) {
+        const size_t blk = 2 * sizeof(clio::run::u32) + kOld;
+        Need(payload, off, blk + 2 * sizeof(clio::run::u64));
+        out.insert(out.end(), payload.begin() + off, payload.begin() + off + blk);
+        out.insert(out.end(), kGrow, 0);
+        off += blk;
+        out.insert(out.end(), payload.begin() + off,
+                   payload.begin() + off + 2 * sizeof(clio::run::u64));
+        off += 2 * sizeof(clio::run::u64);
+      }
+      out.insert(out.end(), payload.begin() + off, payload.end());
+      return out;
+    } catch (const std::out_of_range &) {
+      return payload;
+    }
+  }
+
+  /**
+   * Open the descriptor Sync() fsyncs: the file ofs_ writes, not whatever
+   * the path names when Sync runs. A path renamed over (compaction) or
+   * unlinked would otherwise sync another file, or fail with ENOENT.
+   */
+  void OpenSyncFd() {
+#ifndef _WIN32
+    CloseSyncFd();
+    if (ofs_.is_open()) {
+      sync_fd_ = ::open(file_path_.c_str(), O_RDONLY | O_CLOEXEC);
+    }
+#endif
+  }
+
+  /** Close the descriptor OpenSyncFd opened. */
+  void CloseSyncFd() {
+#ifndef _WIN32
+    if (sync_fd_ >= 0) ::close(sync_fd_);
+#endif
+    sync_fd_ = -1;
+  }
+
+  /**
+   * Write a new shard file holding the records of the first `end` bytes of
+   * this one whose seq is above `seq` (TruncateThrough's first phase).
+   * @param tmp the file to write
+   * @param seq highest seq the snapshot covers
+   * @param end bytes of this shard to read (a record boundary)
+   */
+  void WriteKeptRecords(const std::string &tmp, clio::run::u64 seq,
+                        clio::run::u64 end) const {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    uint32_t magic = kWalMagic;
+    out.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
+    for (const auto &rec : Load(end)) {
+      if (rec.seq_ > seq) {
+        WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_);
+      }
+    }
+  }
+
+  /**
+   * Append this shard's bytes past `end` -- whole records appended since
+   * TruncateThrough's first phase -- to `tmp` (mu_ held).
+   * @param tmp the rewritten shard
+   * @param end where the first phase stopped
+   * @return false if the copy failed
+   */
+  bool CopyTail(const std::string &tmp, clio::run::u64 end) const {
+    const clio::run::u64 now = Size();
+    if (now <= end) return true;
+    std::ifstream in(file_path_, std::ios::binary);
+    std::ofstream out(tmp, std::ios::binary | std::ios::app);
+    if (!in.is_open() || !out.is_open()) return false;
+    in.seekg(static_cast<std::streamoff>(end));
+    std::vector<char> buf(now - end);
+    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    if (static_cast<clio::run::u64>(in.gcount()) != buf.size()) return false;
+    out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+    out.flush();
+    return !out.fail();
+  }
+
+  /**
+   * Flush and close the file and the descriptor Sync() fsyncs (sync_mu_
+   * held).
+   */
+  void CloseFile() {
+    if (ofs_.is_open()) {
+      ofs_.flush();
+      ofs_.close();
+    }
+    CloseSyncFd();
+  }
+
+  /**
+   * Record a failed sync, sticky (mu_ held; see Sync()).
+   * @param stream_failed whether a write to the file failed (else the fsync)
+   * @return false
+   */
+  bool SyncFailedLocked(bool stream_failed) {
+    const int err = errno;
+    sync_failed_ = true;
+    dirty_ = true;
+    HLOG(kError, "TransactionLog: sync of {} failed ({}); this log reports "
+         "every later sync as failed until a restart", file_path_,
+         stream_failed ? "a write to it failed" : std::strerror(err));
+    return false;
+  }
+
 
  public:
 
@@ -397,6 +703,26 @@ class TransactionLog {
     WriteString(buffer_, txn.blob_name_);
     WriteU32(buffer_, static_cast<clio::run::u32>(txn.new_blocks_.size()));
     for (const auto &blk : txn.new_blocks_) {
+      WriteU32(buffer_, blk.bdev_major_);
+      WriteU32(buffer_, blk.bdev_minor_);
+      WriteRaw(buffer_, &blk.target_query_, sizeof(clio::run::PoolQuery));
+      WriteU64(buffer_, blk.target_offset_);
+      WriteU64(buffer_, blk.size_);
+    }
+    WriteU64(buffer_, txn.wall_ns_);
+    WriteRecord(type, buffer_);
+  }
+
+  void Log(TxnType type, const TxnExtendBlobTail &txn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    buffer_.clear();
+    WriteU32(buffer_, txn.tag_major_);
+    WriteU32(buffer_, txn.tag_minor_);
+    WriteString(buffer_, txn.blob_name_);
+    WriteU32(buffer_, txn.first_);
+    WriteU64(buffer_, txn.prefix_bytes_);
+    WriteU32(buffer_, static_cast<clio::run::u32>(txn.blocks_.size()));
+    for (const auto &blk : txn.blocks_) {
       WriteU32(buffer_, blk.bdev_major_);
       WriteU32(buffer_, blk.bdev_minor_);
       WriteRaw(buffer_, &blk.target_query_, sizeof(clio::run::PoolQuery));
@@ -487,6 +813,14 @@ class TransactionLog {
     WriteRecord(type, buffer_);
   }
 
+  void Log(TxnType type, const TxnNameVersion &txn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    buffer_.clear();
+    WriteString(buffer_, txn.name_);
+    WriteU64(buffer_, txn.ver_);
+    WriteRecord(type, buffer_);
+  }
+
   void Log(TxnType type, const TxnTagXattr &txn) {
     std::lock_guard<std::mutex> lk(mu_);
     buffer_.clear();
@@ -497,13 +831,52 @@ class TransactionLog {
     WriteRecord(type, buffer_);
   }
 
-  /** Flush pending writes to disk */
-  void Sync() {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (ofs_.is_open()) {
+  /**
+   * Flush pending writes to disk. A shard with nothing written since its
+   * last successful sync is skipped: every durability point syncs all of
+   * the runtime's shards, and fsyncing the clean ones cost a client fsync
+   * ~16 device flushes for the one or two shards it actually touched.
+   *
+   * A failure is sticky (#1443). After a failed fsync the kernel may have
+   * dropped the dirty pages and marked them clean, so a retry can succeed
+   * with the records lost ("fsyncgate"); a failed write(2) means records
+   * never reached the file. Either way no later sync of this log may report
+   * durability, until a restart replays what the file actually holds.
+   * @return true when every record written so far is durable
+   */
+  bool Sync() {
+    // The fsync runs outside mu_: every record is already in the kernel
+    // (WriteRecord flushes each one), so it needs no exclusion from Log(),
+    // only from a change of sync_fd_ (sync_mu_). Holding mu_ across it
+    // blocked every record of this shard -- the worker thread logging it --
+    // for the whole fsync, hundreds of ms with a busy WAL.
+    std::lock_guard<std::mutex> sl(sync_mu_);
+    int fd = -1;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (sync_failed_) return false;
+      if (!ofs_.is_open() || !dirty_) return true;
       ofs_.flush();
-      FsyncPath(file_path_);
+      if (ofs_.fail()) return SyncFailedLocked(true);
+      dirty_ = false;  // a record logged from here on sets it again
+      fd = sync_fd_;
     }
+    errno = 0;
+#ifndef _WIN32
+    const bool ok = fd >= 0 ? ::fsync(fd) == 0 : FsyncPath(file_path_);
+#else
+    (void)fd;
+    const bool ok = FsyncPath(file_path_);
+#endif
+    if (ok) return true;
+    std::lock_guard<std::mutex> lk(mu_);
+    return SyncFailedLocked(false);
+  }
+
+  /** @return true once a write or fsync of this log has failed (sticky). */
+  bool SyncFailed() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return sync_failed_;
   }
 
   /**
@@ -575,39 +948,69 @@ class TransactionLog {
     return ec ? 0 : static_cast<clio::run::u64>(sz);
   }
 
+  /** One shard as read from disk: its good records and where they end. */
+  struct LoadResult {
+    std::vector<WalRecord> records;  /**< every record before the first bad one */
+    clio::run::u64 valid_end = 0;    /**< file offset just past the last good record */
+    clio::run::u64 file_size = 0;    /**< bytes considered (file size, or the limit) */
+    bool foreign = false;            /**< the file does not open with a known magic */
+    std::string why;                 /**< why reading stopped before file_size */
+  };
+
   /**
    * Load every record from the WAL file on disk, each carrying the GLOBAL
    * seq it was written with (see SetSeqCounter). A file that does not open
    * with kWalMagic predates the sequence-numbered format (or is corrupt);
-   * it is not parseable as this format, so it is rejected wholesale with a
-   * log line rather than guessed at record-by-record -- this branch is new,
-   * so no deployed WAL is expected to be in the old, magic-less format.
+   * it is rejected wholesale with a log line. Reading ends at the first
+   * record that is cut short or does not decode; the bytes from there on
+   * are reported at error level, never dropped silently (#1616).
+   * @param limit read only the records within the file's first `limit`
+   *        bytes (a record boundary; default: the whole file)
+   * @return the records before the first bad one
    */
-  std::vector<WalRecord> Load() const {
-    std::vector<WalRecord> entries;
+  std::vector<WalRecord> Load(clio::run::u64 limit = ~clio::run::u64(0)) const {
+    LoadResult res = LoadChecked(limit);
+    ReportDropped(res);
+    return std::move(res.records);
+  }
+
+  /**
+   * Read the shard like Load, without logging.
+   * @param limit read only within the file's first `limit` bytes
+   * @return the good records, where they end, and why reading stopped
+   */
+  LoadResult LoadChecked(clio::run::u64 limit = ~clio::run::u64(0)) const {
+    LoadResult res;
+    std::vector<WalRecord> &entries = res.records;
     namespace fs = std::filesystem;
-    if (!fs::exists(file_path_)) return entries;
+    if (!fs::exists(file_path_)) return res;
 
     std::ifstream ifs(file_path_, std::ios::binary);
-    if (!ifs.is_open()) return entries;
+    if (!ifs.is_open()) return res;
     std::error_code size_ec;
-    const clio::run::u64 file_size =
-        static_cast<clio::run::u64>(fs::file_size(file_path_, size_ec));
-    if (size_ec) return entries;
+    const clio::run::u64 file_size = std::min<clio::run::u64>(
+        static_cast<clio::run::u64>(fs::file_size(file_path_, size_ec)),
+        limit);
+    if (size_ec) return res;
+    res.file_size = file_size;
 
     uint32_t magic = 0;
     ifs.read(reinterpret_cast<char *>(&magic), sizeof(magic));
-    if (!ifs.good() || magic != kWalMagic) {
+    const bool legacy = ifs.good() && magic == kWalMagicV2;
+    if (!ifs.good() || (magic != kWalMagic && !legacy)) {
       HLOG(kWarning,
            "TransactionLog::Load: '{}' is not a sequence-numbered WAL file "
            "(missing/mismatched format magic) -- ignoring it. Old-format "
            "WALs from before this change are not replayable; wipe the "
            "metadata_log_path to start a fresh log.",
            file_path_);
-      return entries;
+      res.foreign = true;
+      return res;
     }
+    res.valid_end = sizeof(magic);
 
-    while (ifs.peek() != EOF) {
+    while (ifs.peek() != EOF &&
+           static_cast<clio::run::u64>(ifs.tellg()) < file_size) {
       uint8_t type_byte;
       ifs.read(reinterpret_cast<char *>(&type_byte), sizeof(type_byte));
       if (!ifs.good()) break;
@@ -625,21 +1028,81 @@ class TransactionLog {
       const std::streamoff pos = ifs.tellg();
       if (pos < 0 || static_cast<clio::run::u64>(pos) + payload_size >
                          file_size) {
-        HLOG(kError,
-             "TransactionLog::Load: {} has a record at offset {} claiming {} "
-             "bytes but only {} remain; ignoring it and everything after",
-             file_path_, static_cast<long long>(pos), payload_size,
-             file_size - static_cast<clio::run::u64>(pos < 0 ? 0 : pos));
+        res.why = "a record claims more bytes than the file holds";
         break;
       }
       std::vector<char> payload(payload_size);
       ifs.read(payload.data(), payload_size);
       if (static_cast<uint32_t>(ifs.gcount()) != payload_size) break;
 
+      if (legacy) {
+        payload = UpgradeLegacyPayload(static_cast<TxnType>(type_byte), payload);
+      }
+      // A zeroed or garbage tail (a power loss can leave the file's size
+      // without its bytes) parses as records that do not decode. The shard
+      // ends at the first one: nothing after it can be trusted (#1616).
+      if (!Decodes(static_cast<TxnType>(type_byte), payload)) {
+        res.why = "a record does not decode (type " +
+                  std::to_string(type_byte) + ", seq " + std::to_string(seq) +
+                  ", " + std::to_string(payload_size) + " bytes)";
+        break;
+      }
       entries.push_back(
           WalRecord{static_cast<TxnType>(type_byte), seq, std::move(payload)});
+      res.valid_end = static_cast<clio::run::u64>(ifs.tellg());
     }
-    return entries;
+    if (res.valid_end < file_size && res.why.empty()) {
+      res.why = "a record header is cut short";
+    }
+    return res;
+  }
+
+  /**
+   * Log, at error level, the part of a shard a load could not use.
+   * @param res the result of LoadChecked on this shard
+   */
+  void ReportDropped(const LoadResult &res) const {
+    if (res.foreign || res.valid_end >= res.file_size) return;
+    HLOG(kError,
+         "TransactionLog: {}: {} at offset {}; kept {} records, dropped the "
+         "last {} bytes",
+         file_path_, res.why, res.valid_end, res.records.size(),
+         res.file_size - res.valid_end);
+  }
+
+  /**
+   * Whether a record's payload decodes as its type. Types this build does
+   * not know are accepted (replay skips them), so a newer build's record
+   * types do not end an older build's shard.
+   * @param type the record's type byte
+   * @param p the record's payload
+   * @return false if the payload is too short or inconsistent for the type
+   */
+  static bool Decodes(TxnType type, const std::vector<char> &p) {
+    try {
+      switch (type) {
+        case TxnType::kCreateNewBlob: DeserializeCreateNewBlob(p); break;
+        case TxnType::kExtendBlob: DeserializeExtendBlob(p); break;
+        case TxnType::kClearBlob: DeserializeClearBlob(p); break;
+        case TxnType::kDelBlob: DeserializeDelBlob(p); break;
+        case TxnType::kCreateTag:
+        case TxnType::kBindName:
+        case TxnType::kUnbindName: DeserializeCreateTag(p); break;
+        case TxnType::kDelTag: DeserializeDelTag(p); break;
+        case TxnType::kSetBlobTransform: DeserializeSetBlobTransform(p); break;
+        case TxnType::kExtendReplica: DeserializeExtendReplica(p); break;
+        case TxnType::kSetBlobDroppable: DeserializeSetBlobDroppable(p); break;
+        case TxnType::kSetTagIdentity: DeserializeSetTagIdentity(p); break;
+        case TxnType::kSetTagXattr:
+        case TxnType::kDelTagXattr: DeserializeTagXattr(p); break;
+        case TxnType::kExtendBlobTail: DeserializeExtendBlobTail(p); break;
+        case TxnType::kNameVersion: DeserializeNameVersion(p); break;
+        default: break;
+      }
+    } catch (const std::exception &) {
+      return false;
+    }
+    return true;
   }
 
   /** Truncate the WAL file (called after a full snapshot compaction). The
@@ -658,39 +1121,42 @@ class TransactionLog {
    * @param seq highest seq the snapshot covers
    */
   void TruncateThrough(clio::run::u64 seq) {
-    std::lock_guard<std::mutex> lk(mu_);
-    const bool was_open = ofs_.is_open();
-    if (ofs_.is_open()) {
-      ofs_.flush();
-      ofs_.close();
-    }
-    std::vector<WalRecord> keep;
-    for (auto &rec : Load()) {
-      if (rec.seq_ > seq) keep.push_back(std::move(rec));
+    // Two phases, so records keep being appended meanwhile (only sync_mu_
+    // is held): the records up to the file's current end are filtered into
+    // the temp file outside mu_; then, under mu_, the bytes appended since
+    // are copied over raw (whole records: each is flushed under mu_) and
+    // the temp file replaces the shard. Rewriting a busy shard under mu_
+    // blocked every record of it for the whole read, rewrite and fsync.
+    std::lock_guard<std::mutex> sl(sync_mu_);
+    clio::run::u64 end = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (ofs_.is_open()) ofs_.flush();
+      end = Size();
     }
     const std::string tmp = file_path_ + ".tmp";
-    {
-      std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-      uint32_t magic = kWalMagic;
-      out.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
-      for (const auto &rec : keep) {
-        WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_);
-      }
-    }
-    if (!DurableReplace(tmp, file_path_)) {
+    WriteKeptRecords(tmp, seq, end);
+    std::lock_guard<std::mutex> lk(mu_);
+    const bool was_open = ofs_.is_open();
+    if (was_open) ofs_.flush();
+    const bool tail_ok = CopyTail(tmp, end);
+    if (was_open) ofs_.close();
+    CloseSyncFd();
+    if (!tail_ok || !DurableReplace(tmp, file_path_)) {
       HLOG(kError, "TransactionLog: could not rewrite {}; keeping it whole",
            file_path_);
     }
     // A deactivated shard (volatile core) stays closed.
-    if (was_open) ofs_.open(file_path_, std::ios::binary | std::ios::app);
+    if (was_open) {
+      ofs_.open(file_path_, std::ios::binary | std::ios::app);
+      OpenSyncFd();
+    }
   }
 
-  /** Sync then close the file handle */
+  /** Flush then close the file handle */
   void Close() {
-    if (ofs_.is_open()) {
-      ofs_.flush();
-      ofs_.close();
-    }
+    std::lock_guard<std::mutex> sl(sync_mu_);
+    CloseFile();
   }
 
   // ---- Static deserialization helpers ----
@@ -734,6 +1200,29 @@ class TransactionLog {
       txn.new_blocks_[i].size_ = ReadU64(data, off);
     }
     txn.wall_ns_ = ReadTrailingU64(data, off);
+    return txn;
+  }
+
+  static TxnExtendBlobTail DeserializeExtendBlobTail(
+      const std::vector<char> &data) {
+    TxnExtendBlobTail txn;
+    size_t off = 0;
+    txn.tag_major_ = ReadU32(data, off);
+    txn.tag_minor_ = ReadU32(data, off);
+    txn.blob_name_ = ReadString(data, off);
+    txn.first_ = ReadU32(data, off);
+    txn.prefix_bytes_ = ReadU64(data, off);
+    clio::run::u32 num_blocks = ReadCount(data, off, kBlockRecordBytes);
+    txn.blocks_.resize(num_blocks);
+    for (clio::run::u32 i = 0; i < num_blocks; ++i) {
+      txn.blocks_[i].bdev_major_ = ReadU32(data, off);
+      txn.blocks_[i].bdev_minor_ = ReadU32(data, off);
+      ReadRaw(data, off, &txn.blocks_[i].target_query_,
+              sizeof(clio::run::PoolQuery));
+      txn.blocks_[i].target_offset_ = ReadU64(data, off);
+      txn.blocks_[i].size_ = ReadU64(data, off);
+    }
+    txn.wall_ns_ = ReadU64(data, off);
     return txn;
   }
 
@@ -792,6 +1281,19 @@ class TransactionLog {
     return txn;
   }
 
+  /**
+   * Read a kNameVersion payload.
+   * @param data the payload
+   * @return the name and its version
+   */
+  static TxnNameVersion DeserializeNameVersion(const std::vector<char> &data) {
+    TxnNameVersion txn;
+    size_t off = 0;
+    txn.name_ = ReadString(data, off);
+    txn.ver_ = ReadU64(data, off);
+    return txn;
+  }
+
   static TxnCreateTag DeserializeCreateTag(const std::vector<char> &data) {
     TxnCreateTag txn;
     size_t off = 0;
@@ -844,6 +1346,14 @@ class TransactionLog {
   std::string file_path_;
   clio::run::u64 capacity_bytes_ = 0;
   std::ofstream ofs_;
+  /** Records were written since the last successful Sync() (guarded by
+   *  mu_). Set conservatively: a failed or skipped durable rewrite keeps it. */
+  bool dirty_ = false;
+  /** A write or fsync of this log failed; Sync() fails from then on
+   *  (guarded by mu_). */
+  bool sync_failed_ = false;
+  /** Descriptor of the file ofs_ writes, for Sync() (-1: none). */
+  int sync_fd_ = -1;
   std::vector<char> buffer_;  // Reusable serialization buffer
   /**
    * One log is shared by every worker whose id maps onto it: the runtime
@@ -854,6 +1364,11 @@ class TransactionLog {
    * defect 14). Log() never suspends, so a plain mutex is correct here.
    */
   std::mutex mu_;
+  /**
+   * Serializes Sync() with every change of sync_fd_ (open, close,
+   * truncate), so the fsync can run outside mu_. Taken before mu_.
+   */
+  std::mutex sync_mu_;
 
   /** Shared global sequence-number source (see SetSeqCounter). Null means
    *  "not wired up yet" (e.g. a standalone TransactionLog used in a unit
@@ -894,6 +1409,7 @@ class TransactionLog {
     if (!ofs_.is_open()) return;
     WriteRecordTo(ofs_, type, NextSeq(), payload);
     ofs_.flush();
+    dirty_ = true;
   }
 
   /** Serialize one record [u8 type][u64 seq][u32 size][payload] to `out`. */

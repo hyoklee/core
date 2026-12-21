@@ -79,12 +79,12 @@ add_executable(test_evict
     test_evict.cc
 )
 
-# Organizer phase hint (Method::kReorganizeHint) API test
+# Data reorganizer phase hint (Method::kReorganizeHint) API test
 add_executable(test_reorganize_hint
     test_reorganize_hint.cc
 )
 
-# Gray-Scott data organizer (organizer: grayscott) policy + end-to-end test
+# Gray-Scott data reorganizer policy (organizer: grayscott) + end-to-end test
 add_executable(test_grayscott_organizer
     test_grayscott_organizer.cc
 )
@@ -95,8 +95,8 @@ add_executable(test_evict_trigger
     test_evict_trigger.cc
 )
 
-# Internal data organizer (issue #738): factory/frecency-score/config units
-# plus the end-to-end periodic DynamicReorganize promote/demote flow.
+# Data reorganizer policies (issue #738): factory/frecency-score/config units
+# plus the end-to-end periodic ReorganizePass promote/demote flow.
 add_executable(test_data_organizer
     test_data_organizer.cc
 )
@@ -387,9 +387,14 @@ target_link_libraries(test_evict
 )
 
 # Link test_reorganize_hint - same dependency set as test_evict
+target_include_directories(test_reorganize_hint PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/data_reorganizer/include
+)
 target_link_libraries(test_reorganize_hint
     clio_cte_core_runtime         # CTE core runtime library
     clio_cte_core_client          # CTE core client library
+    clio_cte_data_reorganizer_runtime   # Data reorganizer policies (linked in-process)
+    clio_cte_data_reorganizer_client    # Data reorganizer client
     clio::run::admin_runtime      # Admin module runtime (required for runtime mode)
     clio::run::admin_client       # Admin module client
     clio::run::bdev_runtime       # Bdev module runtime (required for runtime mode)
@@ -399,9 +404,14 @@ target_link_libraries(test_reorganize_hint
 )
 
 # Link test_grayscott_organizer - same dependency set
+target_include_directories(test_grayscott_organizer PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/data_reorganizer/include
+)
 target_link_libraries(test_grayscott_organizer
     clio_cte_core_runtime         # CTE core runtime library
     clio_cte_core_client          # CTE core client library
+    clio_cte_data_reorganizer_runtime   # Data reorganizer policies (linked in-process)
+    clio_cte_data_reorganizer_client    # Data reorganizer client
     clio::run::admin_runtime      # Admin module runtime (required for runtime mode)
     clio::run::admin_client       # Admin module client
     clio::run::bdev_runtime       # Bdev module runtime (required for runtime mode)
@@ -423,9 +433,14 @@ target_link_libraries(test_evict_trigger
 )
 
 # Link test_data_organizer - using simple_test.h framework (NOT Catch2)
+target_include_directories(test_data_organizer PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/data_reorganizer/include
+)
 target_link_libraries(test_data_organizer
     clio_cte_core_runtime         # CTE core runtime library
     clio_cte_core_client          # CTE core client library
+    clio_cte_data_reorganizer_runtime   # Data reorganizer policies (linked in-process)
+    clio_cte_data_reorganizer_client    # Data reorganizer client
     clio::run::admin_runtime      # Admin module runtime (required for runtime mode)
     clio::run::admin_client       # Admin module client
     clio::run::bdev_runtime       # Bdev module runtime (required for runtime mode)
@@ -1095,6 +1110,58 @@ set_tests_properties(
         LABELS "unit;replicas;cte"
         ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1"
 )
+
+# What a returning owner waits for (#1564). Rules only, no runtime.
+add_executable(test_owed_blobs test_owed_blobs.cc)
+target_include_directories(test_owed_blobs PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/replication/include
+)
+target_link_libraries(test_owed_blobs
+    clio_cte_replication_runtime
+    clio_cte_replication_client
+    clio_cte_core_client
+)
+add_test(NAME cte_owed_blobs COMMAND test_owed_blobs)
+set_tests_properties(cte_owed_blobs PROPERTIES
+    TIMEOUT 60
+    LABELS "unit;replication;cte"
+    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}"
+)
+
+# One put, truncate or delete below the caches; used by clio_fs_suite.
+add_executable(cte_blob_op cte_blob_op.cc)
+target_link_libraries(cte_blob_op clio::cte::core_client clio::run::cxx)
+
+# First tasks of a container arriving at once (one shared client), and tasks
+# for a pool this node does not have (failed, not dropped; force_net only: a
+# single node otherwise never reaches the send path).
+add_executable(test_first_client_race test_first_client_race.cc)
+target_include_directories(test_first_client_race PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/replication/include
+)
+target_link_libraries(test_first_client_race
+    clio_cte_core_runtime
+    clio_cte_core_client
+    clio_cte_replication_runtime
+    clio_cte_replication_client
+    clio::run::admin_runtime
+    clio::run::admin_client
+    clio::run::bdev_runtime
+    clio::run::bdev_client
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+add_test(NAME cte_first_client_race
+    COMMAND test_first_client_race "[shared_client]")
+set_tests_properties(
+    cte_first_client_race
+    PROPERTIES
+        TIMEOUT 300
+        LABELS "unit;replicas;cte"
+        ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1"
+)
 endif()  # TARGET clio_cte_replication_client
 
 # Compressor interposition (issue #886). Gated on the module (build with
@@ -1273,6 +1340,21 @@ set_tests_properties(cte_fs_inode_table PROPERTIES
     LABELS "unit;cte"
     ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
 
+# The fuse_cte fsync decision for a file's unsynced window under clock skew
+# between nodes (#1498): pure, no runtime.
+add_executable(test_fsync_window test_fsync_window.cc)
+target_include_directories(test_fsync_window PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/filesystem/include)
+target_link_libraries(test_fsync_window
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT})
+add_test(NAME cte_fsync_window COMMAND test_fsync_window)
+set_tests_properties(cte_fsync_window PROPERTIES
+    TIMEOUT 60
+    LABELS "unit;cte"
+    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
+
 add_executable(test_cte_conditional_put test_cte_conditional_put.cc)
 target_include_directories(test_cte_conditional_put PRIVATE
     ${CMAKE_SOURCE_DIR}/context-runtime/test)
@@ -1288,6 +1370,25 @@ target_link_libraries(test_cte_conditional_put
 add_test(NAME cte_conditional_put COMMAND test_cte_conditional_put)
 set_tests_properties(cte_conditional_put PROPERTIES
     TIMEOUT 300
+    LABELS "unit;cte"
+    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1")
+
+# #1446: a PutBlob racing a DelBlob of the same blob loses no write.
+add_executable(test_cte_put_del_race test_cte_put_del_race.cc)
+target_include_directories(test_cte_put_del_race PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test)
+target_link_libraries(test_cte_put_del_race
+    clio_cte_core_runtime
+    clio_cte_core_client
+    clio::run::admin_runtime
+    clio::run::admin_client
+    clio::run::bdev_runtime
+    clio::run::bdev_client
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT})
+add_test(NAME cte_put_del_race COMMAND test_cte_put_del_race)
+set_tests_properties(cte_put_del_race PROPERTIES
+    TIMEOUT 120
     LABELS "unit;cte"
     ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1")
 
@@ -1688,6 +1789,8 @@ clio_add_force_net_test(NAME cte_bdev_leak_stress_force_net
 if(TARGET clio_cte_replication_client)
 clio_add_force_net_test(NAME cte_blob_replicas_force_net
     COMMAND test_blob_replicas ENVIRONMENT "${_cte_fn_env_data}" TIMEOUT 600)
+clio_add_force_net_test(NAME cte_first_client_race_force_net
+    COMMAND test_first_client_race ENVIRONMENT "${_cte_fn_env_data}")
 endif()
 
 # NOTE: the legacy GPU CTE tests cte_gpu_coroutine / cte_gpu_core_all /
@@ -1994,6 +2097,10 @@ endif()
 # Add Adapter Unit Tests
 # ------------------------------------------------------------------------------
 add_subdirectory(adapters)
+
+# single_fs: the FUSE daemon's in-process namespace
+add_subdirectory(single_fs)
+add_subdirectory(hash_fs)
 # ------------------------------------------------------------------------------
 # Transaction log (WAL) unit tests — simple_test.h framework (NOT Catch2)
 # ------------------------------------------------------------------------------
@@ -2409,6 +2516,47 @@ set_tests_properties(cfs_fsync_durable PROPERTIES
     LABELS "unit;cte;cfs;msan_skip")
 endif()  # UNIX
 
+# Persistent clio-fs configuration: files survive a graceful stop, and
+# fsynced files survive a killed runtime, across a recovering restart. The
+# write and verify phases run as children of the test binary. Portable: the
+# daemon and the children are spawned through ctp::SystemInfo.
+add_executable(test_cfs_persistence
+    test_cfs_persistence.cc
+)
+target_include_directories(test_cfs_persistence PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+)
+target_compile_definitions(test_cfs_persistence PRIVATE
+    CLIO_RUN_EXE="$<TARGET_FILE:clio_run>"
+    CFS_PERSIST_TEST_EXE="$<TARGET_FILE:test_cfs_persistence>")
+target_link_libraries(test_cfs_persistence
+    clio_cte_filesystem_client
+    clio_cte_core_client
+    clio_cte_core_runtime
+    clio::run::admin_client
+    clio::run::bdev_client
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+add_dependencies(test_cfs_persistence
+    clio_run
+    clio_cte_core_runtime
+    clio_cte_replication_runtime
+    clio_cte_core_persist_write_back_runtime
+    clio_cte_core_shm_cache_writethru_runtime
+    clio_cte_stream_runtime
+    clio_cte_filesystem_runtime
+    clio_bdev_runtime
+    clio_admin_runtime)
+add_test(NAME cfs_persistence
+    COMMAND test_cfs_persistence "[persist]"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set_tests_properties(cfs_persistence PROPERTIES
+    RESOURCE_LOCK "clio_runtime"
+    TIMEOUT 600
+    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
+    LABELS "unit;cte;cfs;persist;msan_skip")
+
 #------------------------------------------------------------------------------
 # core_shm_cache_writethru: client SHM path + chimod flusher (DESIGN.md)
 #------------------------------------------------------------------------------
@@ -2436,4 +2584,21 @@ if(CLIO_CTE_ENABLE_SHM_WTC)
       LABELS "unit;shm_wtc;cte"
       ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1"
   )
+endif()
+
+# POSIX only: it forks clients and kills them mid-operation (fork, waitpid).
+if(UNIX)
+  add_executable(test_fs_ns_shm test_fs_ns_shm.cc)
+  target_include_directories(test_fs_ns_shm PRIVATE
+      ${CMAKE_SOURCE_DIR}/context-runtime/test
+      ${CMAKE_SOURCE_DIR}/context-transfer-engine/filesystem/include)
+  target_link_libraries(test_fs_ns_shm
+      clio_cte_core_client
+      ctp::cxx
+      ${CMAKE_THREAD_LIBS_INIT})
+  add_test(NAME cte_fs_ns_shm COMMAND test_fs_ns_shm)
+  set_tests_properties(cte_fs_ns_shm PROPERTIES
+      TIMEOUT 120
+      LABELS "unit;cte"
+      ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
 endif()

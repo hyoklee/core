@@ -658,7 +658,22 @@ class Worker {
    */
   void EndTask(clio::run::shared_ptr<Task> &task_ptr, bool can_resched);
 
+  /**
+   * Complete a task whose pool is not on this node, so it has no container to
+   * account it to. Its submitter still gets the return code; EndTask would
+   * return without completing it.
+   * @param task_ptr the task, with its return code set
+   */
+  void EndTaskWithoutContainer(clio::run::shared_ptr<Task> &task_ptr);
+
  private:
+  /**
+   * Signal a finished task's submitter on this node (or its external client)
+   * and drop the task's reference to itself.
+   * @param task_ptr the finished task
+   */
+  void SendLocalResponse(clio::run::shared_ptr<Task> &task_ptr);
+
   /**
    * Continue processing blocked tasks that are ready to resume
    * @param force If true, process both queues regardless of iteration count
@@ -905,6 +920,35 @@ class Worker {
   u32 current_sleep_us_;  // Current sleep duration in microseconds
   u64 sleep_count_;  // Number of times sleep was called in current idle period
   ctp::Timepoint idle_start_;  // Time when worker became idle
+
+ public:
+  /** Tasks suspended on this worker awaiting a future (a subtask, local or
+   *  remote): while any are, the worker keeps polling instead of parking,
+   *  so their completion resumes them without a wakeup. */
+  std::atomic<u64> awaiting_{0};
+  /** Steady ns of the last change to awaiting_ (bounds a leaked count). */
+  std::atomic<u64> await_activity_ns_{0};
+
+  /**
+   * Count a task that just suspended awaiting a future on this worker.
+   * @param task the task
+   */
+  void NoteAwaitSuspend(Task *task);
+
+  /**
+   * Uncount a task resumed by its awaited future's completion.
+   * @param task the task
+   */
+  static void NoteAwaitResume(Task *task);
+
+  /**
+   * Whether an idle worker past its busy wait keeps polling because tasks on
+   * it await subtask completions (see awaiting_).
+   * @return true to keep polling instead of parking
+   */
+  bool KeepPollingForAwaits() const;
+
+ private:
 
   // EventManager for efficient worker suspension and event monitoring
   ctp::lbm::EventManager event_manager_;

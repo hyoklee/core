@@ -1,0 +1,1436 @@
+/*
+ * Copyright (c) 2024, Gnosis Research Center, Illinois Institute of Technology
+ * All rights reserved.
+ *
+ * This file is part of IOWarp Core.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice,
+ *    this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ *    contributors may be used to endorse or promote products derived from
+ *    this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/**
+ * @file test_single_fs.cc
+ * single_fs (the FUSE daemon's in-process namespace, sfs::Fs) against a
+ * live runtime with a persistent CTE core pool. Each phase runs in a child
+ * process of this binary, the way the FUSE daemon is a process of its own:
+ *   - ns: every namespace operation, remounted between steps;
+ *   - dir: a directory past several block splits, readdir by cookie;
+ *   - evict: a tiny memory budget, thousands of files, all still reachable;
+ *   - kill: the daemon is SIGKILLed mid-workload; what it fsynced survives;
+ *   - runtime kill: the runtime dies after an fsync; restarted with
+ *     recovery, the fsynced state is there.
+ */
+
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "clio_cte/single_fs/fs.h"
+#include "clio_cte/shm_singlefs/data_cache.h"
+#include "clio_ctp/introspect/system_info.h"
+#include "clio_runtime/clio_runtime.h"
+#include "runtime_server.h"
+#include "simple_test.h"
+
+namespace fs = std::filesystem;
+namespace sfs = clio::cte::single_fs;
+using sfs::u32;
+using sfs::u64;
+
+namespace {
+
+constexpr const char *kPhaseEnv = "CLIO_SINGLE_FS_TEST_PHASE";
+constexpr const char *kStorageEnv = "SFS_TEST_STORAGE_DIR";
+constexpr const char *kCorePoolId = "512.0";
+/** The shm write-through cache over the core (SFS_TEST_SHM_CACHE=1). */
+constexpr const char *kCachePoolId = "568.0";
+
+/** @return true when the tests run single_fs over the shm data cache */
+bool UseShmCache() {
+  return ctp::SystemInfo::Getenv("SFS_TEST_SHM_CACHE") == "1";
+}
+/** The kill phase's record of what it fsynced (written after each fsync). */
+constexpr const char *kDeferredEnv = "SFS_TEST_DEFERRED_SYNCS";
+constexpr const char *kWorkEnv = "CLIO_SINGLE_FS_TEST_WORK";
+constexpr const char *kLedgerEnv = "CLIO_SINGLE_FS_TEST_LEDGER";
+/**
+ * Bytes the kill phase may ledger across all of its rounds before it
+ * switches to small files. The rounds never delete what they keep and the
+ * runtime's tier is 512 MB: unbounded, a runner with cheap fsyncs filled it
+ * by the fourth round and fsync rightly answered ENOSPC (#1542).
+ */
+constexpr u64 kKillDataBudget = 128ull << 20;
+
+/** Deterministic bytes of file `seed`. */
+std::string Pattern(size_t n, int seed) {
+  std::string v(n, '\0');
+  for (size_t i = 0; i < n; ++i) {
+    v[i] = static_cast<char>((i * 31 + static_cast<size_t>(seed) * 7) % 251);
+  }
+  return v;
+}
+
+fs::path WorkDir() {
+  const std::string base = ctp::SystemInfo::Getenv(kStorageEnv);
+  const fs::path parent =
+      base.empty() ? fs::temp_directory_path() : fs::path(base);
+  return parent / ("single_fs_test_" + std::to_string(getpid()));
+}
+
+unsigned Port() { return 14000u + static_cast<unsigned>(getpid() % 4000); }
+
+/** Runtime config: one persistent core pool, plus the shm cache over it
+ *  when SFS_TEST_SHM_CACHE=1. */
+/** @return whether the test runs the core with fsync_mode "deferred" */
+bool DeferredSyncs() {
+  return !ctp::SystemInfo::Getenv(kDeferredEnv).empty();
+}
+
+std::string WriteConfig(const fs::path &work) {
+  auto p = [&work](const char *name) { return (work / name).generic_string(); };
+  const std::string yaml = p("single_fs.yaml");
+  std::ofstream f(yaml);
+  f << "compose:\n"
+       "  - mod_name: clio_cte_core\n"
+       "    pool_name: single_fs_core\n"
+       "    pool_query: local\n"
+       "    pool_id: \"" << kCorePoolId << "\"\n"
+       "    durability: persistent\n"
+       "    storage:\n"
+       "      - path: \"" << p("core_tier.dat") << "\"\n"
+       "        bdev_type: file\n"
+       "        capacity_limit: 512mb\n"
+       "        score: 1.0\n"
+       "        persistence_level: long_term\n"
+       "    performance:\n"
+       "      metadata_log_path: \"" << p("core_meta") << "\"\n"
+       "      fsync_mode: "
+    << (DeferredSyncs() ? "deferred" : "durable") << "\n";
+  if (UseShmCache()) {
+    f << "  - mod_name: clio_cte_core_shm_cache_writethru\n"
+         "    pool_name: single_fs_shm_cache\n"
+         "    pool_query: local\n"
+         "    pool_id: \"" << kCachePoolId << "\"\n"
+         "    next_pool_id: \"" << kCorePoolId << "\"\n"
+         "    md_only: false\n"
+         "    capacity: \"256M\"\n"
+         "    max_blobs: 65536\n";
+  }
+  return yaml;
+}
+
+int RunToCompletion(const std::string &exe,
+                    const std::vector<std::string> &args,
+                    const std::string &log, int timeout_sec) {
+  ctp::SpawnedProcess proc = ctp::SystemInfo::SpawnProcess(exe, args, log);
+  if (!proc.valid) return -1;
+  int rc = 0;
+  if (!ctp::SystemInfo::WaitForChild(proc, timeout_sec * 1000, &rc)) {
+    ctp::SystemInfo::TerminateChild(proc);
+    return -3;
+  }
+  return rc;
+}
+
+/** Print a child's log into the test output. */
+void DumpLog(const std::string &log) {
+  std::ifstream in(log);
+  std::string line;
+  while (std::getline(in, line)) INFO("  child| " << line);
+}
+
+/** The runtime the phases run against (set by Runtime::Start). */
+clio::run::test::RuntimeServer *g_server = nullptr;
+
+/**
+ * Say whether the runtime is still alive and print its threads, its sanitizer
+ * report and the end of its log. A phase that fails because the runtime died or
+ * hung says so nowhere else (#1574).
+ */
+void DumpRuntime() {
+  if (g_server == nullptr) return;
+  INFO("  runtime| " << (g_server->IsRunning() ? "alive"
+                                              : g_server->ExitDescription()));
+  std::istringstream in(g_server->ThreadReport() +
+                        g_server->SanitizerReports() +
+                        clio::run::test::RuntimeServer::LogTail(200));
+  std::string line;
+  while (std::getline(in, line)) INFO("  runtime| " << line);
+}
+
+/**
+ * Run a phase in a child process.
+ * @param kill_after_ms > 0: SIGKILL the child after this long
+ * @return its exit code (0 when killed as planned)
+ */
+int RunPhase(const std::string &phase, const fs::path &work,
+             int kill_after_ms = 0) {
+  ctp::SystemInfo::Setenv(kPhaseEnv, phase, 1);
+  ctp::SystemInfo::Setenv(kWorkEnv, work.string(), 1);
+  const std::string log = (work / ("phase_" + phase + ".log")).string();
+  const auto t0 = std::chrono::steady_clock::now();
+  int rc = 0;
+  if (kill_after_ms > 0) {
+    ctp::SpawnedProcess proc =
+        ctp::SystemInfo::SpawnProcess(SINGLE_FS_TEST_EXE, {"[single_fs_child]"}, log);
+    if (!proc.valid) return -1;
+    if (ctp::SystemInfo::WaitForChild(proc, kill_after_ms, &rc)) {
+      rc = rc == 0 ? -4 : rc;  // it was meant to still be running
+    } else {
+      ctp::SystemInfo::TerminateChild(proc, 0);  // SIGKILL, no grace
+      rc = 0;
+    }
+  } else {
+    rc = RunToCompletion(SINGLE_FS_TEST_EXE, {"[single_fs_child]"}, log, 600);
+  }
+  ctp::SystemInfo::Unsetenv(kPhaseEnv);
+  // Printed for passing runs too, so CI logs show where the time went.
+  std::cout << "  [timing] phase " << phase << ": "
+            << std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count()
+            << " ms" << std::endl;
+  if (rc != 0) {
+    DumpLog(log);
+    DumpRuntime();
+  }
+  return rc;
+}
+
+/** Start a runtime over `work`; recover = reopen the existing storage. */
+struct Runtime {
+  clio::run::test::RuntimeServer server;
+  Runtime() = default;
+  ~Runtime() {
+    if (g_server == &server) g_server = nullptr;
+  }
+  Runtime(const Runtime &) = delete;
+  Runtime &operator=(const Runtime &) = delete;
+  bool Start(const fs::path &work, bool recover, const std::string &tag) {
+    ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work), 1);
+    ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+    ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+    ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+    ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                            (work / ("runtime_" + tag + ".log")).string(), 1);
+    ctp::SystemInfo::Setenv("CLIO_ALLOW_PTRACE", "1", 1);  // ThreadReport
+    if (!server.Start(Port(), "127.0.0.1", false, false, recover)) return false;
+    g_server = &server;
+    const bool ready = server.WaitForReady();
+    if (!ready) DumpRuntime();
+    return ready;
+  }
+  void Stop(const fs::path &work) {
+    (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "5000"},
+                          (work / "stop.log").string(), 120);
+    for (int i = 0; i < 300 && server.IsRunning(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    server.Stop();
+  }
+};
+
+/** Run phases in order against one runtime. */
+void RunPhases(const std::vector<std::string> &phases) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  Runtime rt;
+  REQUIRE(rt.Start(work, false, "first"));
+  for (const auto &p : phases) {
+    INFO("phase " << p);
+    REQUIRE(RunPhase(p, work) == 0);
+  }
+  rt.Stop(work);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+// ---------------------------------------------------------------------------
+// Child-side helpers.
+
+sfs::Options Opts(size_t cache = 64u << 20) {
+  sfs::Options o;
+  o.core = clio::run::PoolId::FromString(UseShmCache() ? kCachePoolId
+                                                      : kCorePoolId);
+  o.name = "single_fs_test";
+  o.cache_bytes = cache;
+  o.flush_ms = 20;
+  o.writeback_ms = 200;
+  return o;
+}
+
+/** Walk a path from the root (taking and dropping a lookup per step). */
+int Resolve(sfs::Fs &f, const std::string &path, sfs::Attr *out) {
+  u64 cur = sfs::kRootIno;
+  sfs::Attr a;
+  int rc = f.GetAttr(cur, &a);
+  size_t pos = 1;
+  while (rc == 0 && pos < path.size()) {
+    size_t next = path.find('/', pos);
+    if (next == std::string::npos) next = path.size();
+    rc = f.Lookup(cur, path.substr(pos, next - pos), &a);
+    if (rc == 0) {
+      f.Forget(a.ino, 1);
+      cur = a.ino;
+    }
+    pos = next + 1;
+  }
+  if (rc == 0) *out = a;
+  return rc;
+}
+
+/** Create and keep no kernel reference (as after the kernel's forget). */
+u64 Make(sfs::Fs &f, u64 parent, const std::string &name, u32 type,
+         const std::string &target = "") {
+  sfs::Attr a;
+  bool created = false;
+  const int rc =
+      f.Create(parent, name, type, type == sfs::kTypeDir ? 0755 : 0644, 1000,
+               1000, target, true, &a, &created);
+  if (rc != 0 || !created) return 0;
+  f.Forget(a.ino, 1);
+  return a.ino;
+}
+
+/** All names of a directory via readdir in batches of `batch`. */
+std::map<std::string, u64> List(sfs::Fs &f, u64 dir, size_t batch = 7) {
+  std::map<std::string, u64> out;
+  u64 after = 0;
+  for (;;) {
+    std::vector<sfs::DirItem> items;
+    if (f.Readdir(dir, after, batch, &items) != 0) return {{"!err", 0}};
+    if (items.empty()) break;
+    for (const auto &it : items) {
+      if (out.count(it.name) != 0) return {{"!dup " + it.name, 0}};
+      if (it.cookie <= after) return {{"!order", 0}};
+      out[it.name] = it.ino;
+      after = it.cookie;
+    }
+  }
+  return out;
+}
+
+std::string ReadAll(sfs::Fs &f, u64 ino) {
+  sfs::Attr a;
+  if (f.GetAttr(ino, &a) != 0) return "!getattr";
+  std::string buf(a.size, '\0');
+  const auto n = f.Read(ino, 0, buf.size(), buf.data());
+  if (n < 0) return "!read";
+  buf.resize(static_cast<size_t>(n));
+  return buf;
+}
+
+#define CHK(cond)                                                    \
+  do {                                                               \
+    if (!(cond)) {                                                   \
+      fprintf(stderr, "CHECK failed %s:%d: %s\n", __FILE__, __LINE__, \
+              #cond);                                                \
+      fflush(stderr);                                                \
+      _exit(3);                                                      \
+    }                                                                \
+  } while (0)
+
+/**
+ * Mount @p f. Over the shm cache (SFS_TEST_SHM_CACHE=1) this is the
+ * shm_singlefs mount: the store is connected to the cache segment first, and
+ * the phase fails if it does not connect (the test would otherwise run the
+ * task path and prove nothing about the shm data path).
+ * @param f the namespace (not yet mounted)
+ * @return Mount's result
+ */
+int MountFs(sfs::Fs &f) {
+  if (UseShmCache()) {
+    CHK(clio::cte::shm_singlefs::ConnectDataCache(&f));
+  }
+  return f.Mount();
+}
+
+// ---- phase: ns ----
+
+void PhaseNs() {
+  const std::string data = Pattern(3 * (1u << 20) + 4097, 1);
+  u64 d = 0, f1 = 0, f2 = 0, sl = 0;
+  {
+    sfs::Fs f(Opts());
+    CHK(MountFs(f) == 0);
+    d = Make(f, sfs::kRootIno, "d", sfs::kTypeDir);
+    CHK(d != 0);
+    CHK(Make(f, sfs::kRootIno, "d", sfs::kTypeDir) == 0);  // EEXIST
+    f1 = Make(f, d, "f1", sfs::kTypeFile);
+    sl = Make(f, d, "s", sfs::kTypeSymlink, "/target/path");
+    CHK(f1 != 0 && sl != 0);
+    CHK(f.Open(f1, O_RDWR) == 0);
+    CHK(f.Write(f1, 0, data.data(), data.size()) ==
+        static_cast<std::int64_t>(data.size()));
+    CHK(f.Append(f1, "tail", 4) == 4);
+    CHK(f.Fsync(f1) == 0);
+    f.Release(f1);
+    sfs::Attr a;
+    CHK(f.Link(f1, sfs::kRootIno, "hard", &a) == 0 && a.nlink == 2);
+    f.Forget(f1, 1);
+    CHK(f.SetXattr(f1, "user.k", std::string(5000, 'x'), 0) == 0);
+    CHK(f.SetXattr(f1, "user.k", "v", 1) == EEXIST);
+    CHK(f.Rename(d, "f1", d, "f1b", 0) == 0);
+    f2 = Make(f, d, "f2", sfs::kTypeFile);
+    CHK(f.Rename(d, "f2", d, "f1b", 1) == EEXIST);       // NOREPLACE
+    CHK(f.Rename(d, "f2", sfs::kRootIno, "hard", 2) == 0);  // EXCHANGE
+    CHK(f.Rmdir(sfs::kRootIno, "d") == ENOTEMPTY);
+    f.Unmount();
+  }
+  {
+    sfs::Fs f(Opts());
+    CHK(MountFs(f) == 0);
+    sfs::Attr a;
+    CHK(Resolve(f, "/d/f1b", &a) == 0 && a.ino == f1);
+    CHK(a.nlink == 2 && a.size == data.size() + 4);
+    CHK(ReadAll(f, f1) == data + "tail");
+    CHK(Resolve(f, "/d/f2", &a) == 0 && a.ino == f1);   // exchanged
+    CHK(Resolve(f, "/hard", &a) == 0 && a.ino == f2);
+    std::string t;
+    CHK(f.Readlink(sl, &t) == 0 && t == "/target/path");
+    std::string xv;
+    CHK(f.GetXattr(f1, "user.k", &xv) == 0 && xv == std::string(5000, 'x'));
+    auto names = List(f, d);
+    CHK(names.size() == 3 && names.count("f1b") && names.count("f2") &&
+        names.count("s"));
+    // Shrink, then grow: the bytes past the cut read as zeros.
+    CHK(f.Open(f1, O_RDWR) == 0);
+    sfs::Attr in;
+    in.size = 1000;
+    CHK(f.SetAttr(f1, sfs::kSetSize, in, &a) == 0 && a.size == 1000);
+    in.size = 5000;
+    CHK(f.SetAttr(f1, sfs::kSetSize, in, &a) == 0 && a.size == 5000);
+    const std::string got = ReadAll(f, f1);
+    CHK(got.substr(0, 1000) == data.substr(0, 1000));
+    CHK(got.substr(1000) == std::string(4000, '\0'));
+    // Unlink while open: readable until release, freed after.
+    CHK(f.Unlink(d, "f1b") == 0);
+    CHK(f.Unlink(d, "f2") == 0);
+    CHK(f.GetAttr(f1, &a) == 0 && a.nlink == 0);
+    CHK(ReadAll(f, f1).size() == 5000);
+    f.Release(f1);
+    CHK(f.GetAttr(f1, &a) == ENOENT);
+    CHK(f.Unlink(d, "s") == 0);
+    CHK(f.Rmdir(sfs::kRootIno, "d") == 0);
+    CHK(Resolve(f, "/d", &a) == ENOENT);
+    f.Unmount();
+  }
+  {
+    sfs::Fs f(Opts());
+    CHK(MountFs(f) == 0);
+    sfs::Attr a;
+    CHK(Resolve(f, "/d", &a) == ENOENT);
+    CHK(Resolve(f, "/hard", &a) == 0 && a.ino == f2 && a.nlink == 1);
+    CHK(List(f, sfs::kRootIno).size() == 1);
+    f.Unmount();
+  }
+}
+
+// ---- phase: dir (splits) ----
+
+constexpr int kDirFiles = 5000;
+
+void PhaseDir() {
+  u64 d = 0;
+  {
+    sfs::Fs f(Opts());
+    CHK(MountFs(f) == 0);
+    d = Make(f, sfs::kRootIno, "big", sfs::kTypeDir);
+    for (int i = 0; i < kDirFiles; ++i) {
+      CHK(Make(f, d, "n" + std::to_string(i), sfs::kTypeFile) != 0);
+    }
+    for (int i = 0; i < kDirFiles; i += 3) {
+      CHK(f.Unlink(d, "n" + std::to_string(i)) == 0);
+    }
+    auto names = List(f, d, 100);
+    CHK(names.size() == static_cast<size_t>(kDirFiles - (kDirFiles + 2) / 3));
+    f.Unmount();
+  }
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  auto names = List(f, d, 64);
+  CHK(names.size() == static_cast<size_t>(kDirFiles - (kDirFiles + 2) / 3));
+  for (int i = 0; i < kDirFiles; ++i) {
+    sfs::Attr a;
+    const int rc = Resolve(f, "/big/n" + std::to_string(i), &a);
+    CHK(rc == (i % 3 == 0 ? ENOENT : 0));
+  }
+  sfs::Attr a;
+  CHK(f.GetAttr(d, &a) == 0 && a.size == names.size());
+  f.Unmount();
+}
+
+// ---- phase: evict ----
+
+constexpr int kEvictFiles = 4000;
+
+void PhaseEvict() {
+  sfs::Fs f(Opts(256u << 10));  // 256 KiB of items
+  CHK(MountFs(f) == 0);
+  const u64 d = Make(f, sfs::kRootIno, "e", sfs::kTypeDir);
+  for (int i = 0; i < kEvictFiles; ++i) {
+    const u64 ino = Make(f, d, "x" + std::to_string(i), sfs::kTypeFile);
+    CHK(ino != 0);
+    if (i % 100 == 0) {
+      const std::string v = Pattern(100 + i, i);
+      CHK(f.Open(ino, O_RDWR) == 0);
+      CHK(f.Write(ino, 0, v.data(), v.size()) ==
+          static_cast<std::int64_t>(v.size()));
+      f.Release(ino);
+    }
+  }
+  CHK(f.Checkpoint() == 0);
+  fprintf(stderr, "evict: cached %zu bytes, %zu items\n", f.CachedBytes(),
+          f.CachedItems());
+  CHK(f.CachedBytes() <= (256u << 10));
+  for (int i = 0; i < kEvictFiles; ++i) {
+    sfs::Attr a;
+    CHK(Resolve(f, "/e/x" + std::to_string(i), &a) == 0);
+    if (i % 100 == 0) CHK(ReadAll(f, a.ino) == Pattern(100 + i, i));
+  }
+  CHK(f.Checkpoint() == 0);
+  CHK(f.CachedBytes() <= (256u << 10));
+  f.Unmount();
+}
+
+// ---- phase: cut (the daemon dies right after it cut fsynced files) ----
+
+/** One file the cut phase fsyncs and then cuts. */
+struct CutCase {
+  const char *name;
+  u64 size;     ///< bytes written and fsynced
+  u64 cut;      ///< size it is cut to
+  u64 regrow;   ///< size it is then extended to, or 0
+  bool rewrite; ///< new bytes are then written from the start
+};
+
+constexpr u64 kCutPage = 1u << 20;
+constexpr CutCase kCutCases[] = {
+    {"to_zero", 3 * kCutPage + 5, 0, 0, false},
+    {"mid_page", 3 * kCutPage + 5, kCutPage + 4321, 0, false},
+    {"page_boundary", 3 * kCutPage + 5, 2 * kCutPage, 0, false},
+    {"same_page", 70000, 600, 0, false},
+    {"cut_regrow", 2 * kCutPage, kCutPage / 2, 3 * kCutPage, false},
+    {"cut_rewrite", 2 * kCutPage + 9, 0, 0, true},
+};
+constexpr u64 kRewriteBytes = kCutPage + 77;
+
+/**
+ * Fsync files, cut them and die at once. The background thread flushes the
+ * journal only after an hour here, so every record that nothing waited for
+ * dies with the process.
+ */
+void PhaseCutWork() {
+  sfs::Options o = Opts();
+  o.flush_ms = o.writeback_ms = 3600 * 1000;
+  sfs::Fs f(o);
+  CHK(MountFs(f) == 0);
+  std::vector<u64> inos;
+  for (const CutCase &c : kCutCases) {
+    const u64 ino = Make(f, sfs::kRootIno, c.name, sfs::kTypeFile);
+    CHK(ino != 0 && f.Open(ino, O_RDWR) == 0);
+    const std::string v = Pattern(c.size, static_cast<int>(inos.size()));
+    CHK(f.Write(ino, 0, v.data(), v.size()) ==
+        static_cast<std::int64_t>(v.size()));
+    CHK(f.Fsync(ino) == 0);
+    inos.push_back(ino);
+  }
+  for (size_t i = 0; i < inos.size(); ++i) {
+    const CutCase &c = kCutCases[i];
+    sfs::Attr in, out;
+    in.size = c.cut;
+    CHK(f.SetAttr(inos[i], sfs::kSetSize, in, &out) == 0);
+    if (c.regrow != 0) {
+      in.size = c.regrow;
+      CHK(f.SetAttr(inos[i], sfs::kSetSize, in, &out) == 0);
+    }
+    if (c.rewrite) {
+      const std::string v = Pattern(kRewriteBytes, 99);
+      CHK(f.Write(inos[i], 0, v.data(), v.size()) ==
+          static_cast<std::int64_t>(v.size()));
+    }
+  }
+  _exit(0);  // no unmount, no flush: as a SIGKILL leaves it
+}
+
+/**
+ * Whether a file is one a kill may leave: all its fsynced bytes, or cut,
+ * with zeros (or the rewrite's bytes) after the cut.
+ * @param c the case
+ * @param old the bytes that were fsynced
+ * @param got the bytes the file has now
+ * @return true when it is
+ */
+bool CutOutcomeOk(const CutCase &c, const std::string &old,
+                  const std::string &got) {
+  if (got == old) return true;
+  const std::string next = c.rewrite ? Pattern(kRewriteBytes, 99) : "";
+  const u64 end = std::max({c.cut, c.regrow, static_cast<u64>(next.size())});
+  if (got.size() < c.cut || got.size() > end) return false;
+  if (got.compare(0, c.cut, old, 0, c.cut) != 0) return false;
+  for (size_t i = c.cut; i < got.size(); ++i) {
+    if (got[i] != 0 && (i >= next.size() || got[i] != next[i])) return false;
+  }
+  return true;
+}
+
+/** Check every cut file, then that bytes past a cut never come back. */
+void PhaseCutVerify() {
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  int seed = 0;
+  bool ok = true;
+  for (const CutCase &c : kCutCases) {
+    sfs::Attr a, in, out;
+    CHK(Resolve(f, std::string("/") + c.name, &a) == 0);
+    const std::string old = Pattern(c.size, seed++);
+    std::string got = ReadAll(f, a.ino);
+    if (!CutOutcomeOk(c, old, got)) {
+      fprintf(stderr, "%s: %zu bytes, neither the old nor the cut file\n",
+              c.name, got.size());
+      ok = false;
+      continue;
+    }
+    in.size = got.size() + 2 * kCutPage;
+    CHK(f.SetAttr(a.ino, sfs::kSetSize, in, &out) == 0);
+    got.resize(in.size, '\0');
+    CHK(ReadAll(f, a.ino) == got);
+  }
+  CHK(ok);
+  f.Unmount();
+}
+
+// ---- phase: span (the first journal chunk begins before the superblock's
+// written-back point) ----
+
+constexpr int kSpanFiles = 20;
+
+/**
+ * Leave a store as a kill leaves it when a record was logged between a
+ * write-back's snapshot and its journal flush: written_back lies inside a
+ * chunk, with a later chunk behind it (#1589). The record before that point
+ * only sets the root's mode, so skipping it loses nothing.
+ */
+void PhaseSpanWork() {
+  sfs::Options o = Opts();
+  o.flush_ms = o.writeback_ms = 3600 * 1000;
+  sfs::Fs f(o);
+  CHK(MountFs(f) == 0);
+  std::vector<sfs::Super> supers;
+  sfs::Attr in, out;
+  in.mode = 0755;
+  CHK(f.SetAttr(sfs::kRootIno, sfs::kSetMode, in, &out) == 0);
+  for (int i = 0; i < kSpanFiles; ++i) {  // each fsync flushes one chunk
+    const u64 ino =
+        Make(f, sfs::kRootIno, "s" + std::to_string(i), sfs::kTypeFile);
+    CHK(ino != 0);
+    const std::string v = Pattern(1000 + i, i);
+    CHK(f.Write(ino, 0, v.data(), v.size()) ==
+        static_cast<std::int64_t>(v.size()));
+    CHK(f.Fsync(ino) == 0);
+  }
+  CHK(f.GetStore()->ReadSupers(&supers) == 0 && !supers.empty());
+  sfs::Super s = supers.front();
+  s.gen += 1;
+  s.written_back += 1;
+  CHK(f.GetStore()->WriteSuper(s) == 0 && f.GetStore()->SyncMeta() == 0);
+  _exit(0);
+}
+
+/** Every file the span phase fsynced is there. */
+void PhaseSpanVerify() {
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  for (int i = 0; i < kSpanFiles; ++i) {
+    sfs::Attr a;
+    CHK(Resolve(f, "/s" + std::to_string(i), &a) == 0);
+    CHK(ReadAll(f, a.ino) == Pattern(1000 + i, i));
+  }
+  f.Unmount();
+}
+
+// ---- phase: gap (a chunk is missing with others behind it) ----
+
+/** Fsync files into several chunks, then lose a chunk in the middle. */
+void PhaseGapWork() {
+  sfs::Options o = Opts();
+  o.flush_ms = o.writeback_ms = 3600 * 1000;
+  sfs::Fs f(o);
+  CHK(MountFs(f) == 0);
+  for (int i = 0; i < 5; ++i) {
+    const u64 ino =
+        Make(f, sfs::kRootIno, "g" + std::to_string(i), sfs::kTypeFile);
+    CHK(ino != 0 && f.Fsync(ino) == 0);
+  }
+  std::vector<u64> chunks;
+  CHK(f.GetStore()->ListChunks(&chunks) == 0 && chunks.size() == 5);
+  f.GetStore()->DeleteChunk(chunks[2]);
+  CHK(f.GetStore()->SyncJournal() == 0);
+  _exit(0);
+}
+
+/**
+ * Durable syncs: the mount is refused, every time, and the other chunks stay.
+ * Deferred syncs: it comes up with what was before the gap, and the chunks
+ * after it have left the journal.
+ */
+void PhaseGapVerify() {
+  for (int i = 0; i < 2; ++i) {
+    sfs::Fs f(Opts());
+    std::vector<u64> chunks;
+    if (!DeferredSyncs()) {
+      CHK(f.Mount() == EIO);
+      CHK(f.GetStore()->ListChunks(&chunks) == 0 && chunks.size() == 4);
+      continue;
+    }
+    CHK(f.Mount() == 0);
+    for (int k = 0; k < 5; ++k) {
+      sfs::Attr a;
+      CHK(Resolve(f, "/g" + std::to_string(k), &a) == (k < 2 ? 0 : ENOENT));
+    }
+    const std::string name = "new" + std::to_string(i);
+    const u64 ino = Make(f, sfs::kRootIno, name, sfs::kTypeFile);
+    CHK(ino != 0 && f.Fsync(ino) == 0);
+    f.Unmount();
+  }
+}
+
+// ---- phase: adopt (the runtime is replaced under a live daemon) ----
+
+constexpr const char *kAdoptReady = "adopt_ready";  ///< + round, phase -> test
+constexpr const char *kAdoptUp = "adopt_up";        ///< + round, test -> phase
+constexpr const char *kAdoptResult = "adopt_result";
+constexpr u64 kAdoptBytes = (3u << 20) + 77;
+constexpr int kAdoptDownMs = 3000;  ///< how long the runtime stays dead
+constexpr int kAdoptTries = 5;
+constexpr int kAdoptRounds = 2;  ///< restarts in a row
+
+/** What each first fsync of a file returned, for the next phase. */
+struct AdoptLog {
+  std::mutex mu;
+  std::ofstream out;
+  void Add(const std::string &name, int seed, int rc) {
+    std::lock_guard<std::mutex> g(mu);
+    fprintf(stderr, "fsync of %s: %d\n", name.c_str(), rc);
+    out << name << " " << seed << " " << rc << std::endl;
+  }
+};
+
+/**
+ * Create a file and write Pattern(kAdoptBytes, seed) into it.
+ * @param rc out: 0, or the errno of a failed write
+ * @return the inode (open)
+ */
+u64 AdoptPut(sfs::Fs &f, const std::string &name, int seed, int *rc) {
+  const u64 ino = Make(f, sfs::kRootIno, name, sfs::kTypeFile);
+  CHK(ino != 0 && f.Open(ino, O_RDWR) == 0);
+  const std::string v = Pattern(kAdoptBytes, seed);
+  const std::int64_t n = f.Write(ino, 0, v.data(), v.size());
+  const bool all = n == static_cast<std::int64_t>(v.size());
+  *rc = all ? 0 : static_cast<int>(n < 0 ? -n : EIO);
+  return ino;
+}
+
+/** Which runtime this process talks to, and whose cache segment it maps. */
+void PrintSegment(sfs::Fs &f, const char *when) {
+  auto *core = f.GetStore()->Core();
+  auto *ipc = CLIO_CPU_IPC;
+  fprintf(stderr, "%s: segment in use %d, of runtime %u; runtime now %d\n",
+          when, core->HasCache() ? 1 : 0, core->CacheKeys().runtime_pid_,
+          ipc->GetRuntimePid());
+}
+
+/** Two files with unsynced data, each with two open handles. */
+struct AdoptUnsynced {
+  static constexpr int kFiles = 2;
+  u64 ino[kFiles] = {};
+  u64 seen[kFiles][2] = {};  ///< the handles' loss counters
+  void Put(sfs::Fs &f, int round) {
+    for (int k = 0; k < kFiles; ++k) {
+      int rc = 0;
+      ino[k] = AdoptPut(f, "lost" + std::to_string(round) + std::to_string(k),
+                        1, &rc);
+      CHK(rc == 0);
+      for (u64 &s : seen[k]) s = f.SampleLost(ino[k]);
+    }
+  }
+  /** Every handle hears of the loss exactly once; a later one does not. */
+  void Check(sfs::Fs &f) {
+    for (int k = 0; k < kFiles; ++k) {
+      CHK(f.Flush(ino[k], &seen[k][0]) == EIO);
+      CHK(f.Flush(ino[k], &seen[k][0]) == 0);
+      CHK(f.Fsync(ino[k], &seen[k][0]) == 0);
+      CHK(f.Fsync(ino[k], &seen[k][1]) == EIO);
+      CHK(f.Fsync(ino[k], &seen[k][1]) == 0);
+      u64 late = f.SampleLost(ino[k]);
+      CHK(f.Fsync(ino[k], &late) == 0);
+    }
+  }
+};
+
+/**
+ * Keep writing and fsyncing while the test replaces the runtime, twice, then
+ * die. An fsync that returns 0 is a promise.
+ */
+void PhaseAdoptWork() {
+  const fs::path work = ctp::SystemInfo::Getenv(kWorkEnv);
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  AdoptLog log;
+  log.out.open(work / kAdoptResult);
+  int rc = 0;
+  const u64 before = AdoptPut(f, "before", 1, &rc);
+  CHK(rc == 0 && f.Fsync(before) == 0);
+  log.Add("before", 1, 0);
+  for (int round = 0; round < kAdoptRounds; ++round) {
+    const std::string r = std::to_string(round);
+    AdoptUnsynced lost;
+    lost.Put(f, round);
+    PrintSegment(f, "before");
+    std::ofstream(work / (kAdoptReady + r)) << "ok\n";
+    if (round == 0) {
+      while (!fs::exists(work / (kAdoptUp + r))) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      // Another file's fsync meets the new runtime first.
+      bool ok = false;
+      for (int i = 0; i < kAdoptTries; ++i) {
+        const std::string name = "after" + std::to_string(i);
+        const u64 ino = AdoptPut(f, name, 10 + i, &rc);
+        if (rc == 0) rc = f.Fsync(ino);
+        log.Add(name, 10 + i, rc);
+        ok = rc == 0;
+      }
+      CHK(ok);  // a loss is reported, then syncs work again
+    } else {
+      // No request in between: the close itself must find the runtime dead.
+      while (sfs::Store::RuntimeAlive()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+    lost.Check(f);
+    PrintSegment(f, "after");
+    CHK(ReadAll(f, before) == Pattern(kAdoptBytes, 1));
+  }
+  log.out.flush();
+  _exit(0);
+}
+
+/** Write and fsync files without a pause while the runtime is replaced. */
+void PhaseAdoptRace() {
+  const fs::path work = ctp::SystemInfo::Getenv(kWorkEnv);
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  AdoptLog log;
+  log.out.open(work / kAdoptResult);
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> writers;
+  for (int t = 0; t < 4; ++t) {
+    writers.emplace_back([&f, &log, &stop, t] {
+      for (int i = 0; !stop.load(); ++i) {
+        const int seed = t * 10000 + i;
+        const std::string name = "race" + std::to_string(seed);
+        int rc = 0;
+        const u64 ino = AdoptPut(f, name, seed, &rc);
+        if (rc == 0) rc = f.Fsync(ino);
+        log.Add(name, seed, rc);
+        f.Release(ino);
+        CHK(f.Unlink(sfs::kRootIno, "race" + std::to_string(seed - 8)) == 0 ||
+            i < 8);
+      }
+    });
+  }
+  for (int round = 0; round < kAdoptRounds; ++round) {
+    const std::string r = std::to_string(round);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    std::ofstream(work / (kAdoptReady + r)) << "ok\n";
+    while (!fs::exists(work / (kAdoptUp + r))) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  }
+  stop = true;
+  for (auto &w : writers) w.join();
+  _exit(0);
+}
+
+/** Every file whose fsync returned 0 has all its bytes. */
+void PhaseAdoptVerify() {
+  const fs::path work = ctp::SystemInfo::Getenv(kWorkEnv);
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  std::ifstream in(work / kAdoptResult);
+  std::string name;
+  int seed = 0, rc = 0, kept = 0;
+  bool ok = true;
+  while (in >> name >> seed >> rc) {
+    sfs::Attr a;
+    const int found = Resolve(f, "/" + name, &a);
+    // The race phase removes its older files as it goes.
+    if (found == ENOENT && name.rfind("race", 0) == 0) continue;
+    kept += rc == 0 ? 1 : 0;
+    const std::string got = found == 0 ? ReadAll(f, a.ino) : "";
+    const bool same = got == Pattern(kAdoptBytes, seed);
+    fprintf(stderr, "%s: fsync %d, lookup %d, %zu bytes, %s\n", name.c_str(),
+            rc, found, got.size(), same ? "right" : "WRONG");
+    ok = ok && (rc != 0 || same);
+  }
+  CHK(kept >= 2);
+  CHK(ok);
+  f.Unmount();
+}
+
+// ---- phase: super (what Mount does about an unusable superblock) ----
+
+/** Raw access to a filesystem's metadata blobs, past the store. */
+class RawMeta {
+ public:
+  /** @param fs_name filesystem name; @param part its tag ("/meta",
+   *  "/journal" or "/data"). */
+  explicit RawMeta(const std::string &fs_name,
+                   const std::string &part = "/meta")
+      : core_(Opts().core) {
+    auto f = core_.AsyncGetOrCreateTag(fs_name + part,
+                                       clio::cte::core::TagId::GetNull(),
+                                       clio::run::PoolQuery::Local());
+    f.Wait();
+    CHK(f->GetReturnCode() == 0);
+    tag_ = f->tag_id_;
+  }
+  /** Every blob of the tag: name -> bytes. */
+  std::map<std::string, std::string> All() {
+    auto f = core_.AsyncGetContainedBlobs(tag_, clio::run::PoolQuery::Local());
+    f.Wait();
+    CHK(f->GetReturnCode() == 0);
+    std::map<std::string, std::string> out;
+    for (const std::string &name : f->blob_names_) {
+      u64 size = 0;
+      CHK(core_.GetBlobSize(tag_, name, &size,
+                            clio::run::PoolQuery::Local()) == 0);
+      std::string b(size, '\0');
+      CHK(core_.GetBlob(tag_, name, 0, size, b.data(), 0, nullptr,
+                        clio::run::PoolQuery::Local()) == 0);
+      out[name] = b;
+    }
+    return out;
+  }
+  /** Replace superblock copy `slot`. */
+  void PutSuper(u32 slot, const std::string &b) {
+    CHK(core_.PutBlob(tag_, SuperName(slot), 0, b.size(), b.data(), -1.0f,
+                      nullptr, clio::cte::core::kCtePutReplace,
+                      clio::run::PoolQuery::Local()) == 0);
+  }
+  /** Delete superblock copy `slot`. */
+  void DropSuper(u32 slot) {
+    auto f = core_.AsyncDelBlob(tag_, SuperName(slot),
+                                clio::run::PoolQuery::Local());
+    f.Wait();
+    CHK(f->GetReturnCode() == 0);
+  }
+  /** Delete every blob of the tag whose name is not in `keep`. */
+  void DropAllBut(const std::set<std::string> &keep) {
+    for (const auto &[name, bytes] : All()) {
+      if (keep.count(name) != 0) continue;
+      auto f = core_.AsyncDelBlob(tag_, name, clio::run::PoolQuery::Local());
+      f.Wait();
+      CHK(f->GetReturnCode() == 0);
+    }
+  }
+  static std::string SuperName(u32 slot) {
+    return "super." + std::to_string(slot);
+  }
+
+ private:
+  clio::cte::core::Client core_;
+  clio::cte::core::TagId tag_;
+};
+
+/** The superblock `b` as a version with one more field would write it. */
+std::string WithUnknownField(const std::string &b) {
+  namespace fmt = sfs::format;
+  fmt::Reader r(b.data(), b.size());
+  u32 magic = 0, n = 0;
+  const char *p = nullptr;
+  CHK(r.U32(&magic) && r.U32(&n) && r.Bytes(n, &p));
+  const std::string body = std::string(p, n) + std::string(12, '\7');
+  std::string out;
+  fmt::Writer w(&out);
+  w.U32(magic);
+  w.U32(static_cast<u32>(body.size()));
+  w.Bytes(body.data(), body.size());
+  w.U64(fmt::Checksum(body.data(), body.size()));
+  return out;
+}
+
+/** Mount refuses with `want`, twice, and changes no metadata blob. */
+void CheckRefused(RawMeta &raw, int want) {
+  const auto before = raw.All();
+  for (int i = 0; i < 2; ++i) {
+    sfs::Fs f(Opts());
+    CHK(MountFs(f) == want);
+  }
+  CHK(raw.All() == before);
+}
+
+/** Mount works and the file made first is whole. */
+void CheckMounts() {
+  sfs::Fs f(Opts());
+  sfs::Attr a;
+  CHK(MountFs(f) == 0);
+  CHK(Resolve(f, "/kept", &a) == 0);
+  CHK(ReadAll(f, a.ino) == Pattern(300000, 5));
+  f.Unmount();
+}
+
+/** Write one file into a new filesystem. */
+void MakeKept() {
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  const u64 ino = Make(f, sfs::kRootIno, "kept", sfs::kTypeFile);
+  const std::string v = Pattern(300000, 5);
+  CHK(ino != 0 && f.Write(ino, 0, v.data(), v.size()) ==
+                      static_cast<std::int64_t>(v.size()));
+  CHK(f.Fsync(ino) == 0);
+  f.Unmount();
+}
+
+/** Only a blank store is formatted; any other without a usable superblock is
+ *  refused and left as it is (#1609). */
+void PhaseSuper() {
+  MakeKept();
+  RawMeta raw(Opts().name);
+  const auto supers = [&raw](std::string *s) {
+    auto all = raw.All();
+    for (u32 i = 0; i < 2; ++i) s[i] = all.at(RawMeta::SuperName(i));
+  };
+  const auto damaged = [](std::string b) {
+    b[b.size() / 2] ^= 0x40;
+    return b;
+  };
+  std::string s[2];
+  for (u32 slot = 0; slot < 2; ++slot) {  // one damaged: the other serves
+    supers(s);
+    raw.PutSuper(slot, damaged(s[slot]));
+    CheckMounts();
+  }
+  supers(s);
+  for (u32 i = 0; i < 2; ++i) raw.PutSuper(i, damaged(s[i]));
+  CheckRefused(raw, EIO);
+  for (u32 i = 0; i < 2; ++i) raw.PutSuper(i, WithUnknownField(s[i]));
+  CheckRefused(raw, EPROTO);
+  for (u32 i = 0; i < 2; ++i) raw.DropSuper(i);
+  CheckRefused(raw, EIO);
+
+  sfs::Super sup[2];
+  for (u32 i = 0; i < 2; ++i) {
+    CHK(sfs::DecodeSuper(s[i], &sup[i]) == sfs::SuperState::kValid);
+    raw.PutSuper(i, s[i]);
+  }
+  const u32 newest = sup[0].gen > sup[1].gen ? 0 : 1;
+  sup[newest].layout = sfs::kLayoutSharedData + 1;
+  std::string b;
+  sfs::EncodeSuper(sup[newest], &b);
+  raw.PutSuper(newest, b);
+  CheckRefused(raw, EPROTO);
+  raw.PutSuper(newest, WithUnknownField(s[newest]));
+  CheckRefused(raw, EPROTO);  // the older copy must not be used instead
+  raw.PutSuper(newest, s[newest]);
+  CheckMounts();
+}
+
+/** A blank store is formatted, and so is one whose first format was cut
+ *  short before the superblock. */
+void PhaseBlank() {
+  sfs::Options o = Opts();
+  o.name = "single_fs_blank";
+  for (int i = 0; i < 2; ++i) {
+    sfs::Fs f(o);
+    CHK(MountFs(f) == 0);
+    CHK(List(f, sfs::kRootIno).empty());
+    f.Unmount();
+    // Leave what a format cut short before its superblock leaves: the
+    // root's first inode and directory block copies, nothing else.
+    RawMeta(o.name).DropAllBut({"i1.0", "d1.0.0"});
+    RawMeta(o.name, "/journal").DropAllBut({});
+    RawMeta(o.name, "/data").DropAllBut({});
+  }
+}
+
+// ---- phase: kill (the daemon dies mid-workload) ----
+
+/**
+ * Sum the sizes of every file the ledger recorded as fsynced (an upper bound
+ * on what the kill rounds keep in the store; renames and unlinks ignored).
+ * @param ledger path of the ledger
+ * @return bytes ledgered
+ */
+u64 LedgerBytes(const std::string &ledger) {
+  std::ifstream in(ledger);
+  std::string line;
+  u64 total = 0;
+  while (std::getline(in, line)) {
+    if (line.compare(0, 2, "w ") != 0) continue;
+    total += std::stoull(line.substr(line.rfind(' ') + 1));
+  }
+  return total;
+}
+
+/**
+ * Loop forever: create files, write them, fsync, and append the name to the
+ * ledger only after the fsync returned. Some files are renamed and unlinked
+ * (also ledgered after an fsync of the directory). Past kKillDataBudget
+ * the files are small: the pace of creates, fsyncs, renames and unlinks
+ * stays, the data the store must hold stops growing.
+ */
+void PhaseKillWork() {
+  const std::string ledger = ctp::SystemInfo::Getenv(kLedgerEnv);
+  sfs::Fs f(Opts(1u << 20));
+  CHK(MountFs(f) == 0);
+  sfs::Attr a;
+  u64 d = 0;
+  if (Resolve(f, "/k", &a) == 0) {
+    d = a.ino;
+  } else {
+    d = Make(f, sfs::kRootIno, "k", sfs::kTypeDir);
+  }
+  CHK(d != 0);
+  // Names are unique per run (a later round must not collide).
+  const std::string pre = "f" + std::to_string(getpid()) + "_";
+  u64 written = LedgerBytes(ledger);  // by this child and earlier rounds
+  for (int i = 0;; ++i) {
+    const std::string name = pre + std::to_string(i);
+    const u64 ino = Make(f, d, name, sfs::kTypeFile);
+    CHK(ino != 0);
+    const size_t spread = written < kKillDataBudget ? 300000 : 4000;
+    const std::string v = Pattern(1000 + (i * 7919) % spread, i);
+    CHK(f.Open(ino, O_RDWR) == 0);
+    CHK(f.Write(ino, 0, v.data(), v.size()) ==
+        static_cast<std::int64_t>(v.size()));
+    {
+      const int frc = f.Fsync(ino);
+      if (frc != 0) {
+        fprintf(stderr, "kill work: fsync of %s (%zu bytes, file %d, %llu "
+                "bytes ledgered so far) failed: %d (%s)\n",
+                name.c_str(), v.size(), i,
+                static_cast<unsigned long long>(written), frc,
+                strerror(frc));
+      }
+      CHK(frc == 0);
+    }
+    written += v.size();
+    f.Release(ino);
+    std::ofstream(ledger, std::ios::app)
+        << "w " << name << " " << i << " " << v.size() << "\n"
+        << std::flush;
+    if (i % 5 == 4) {
+      const std::string prev = pre + std::to_string(i - 1);
+      const std::string gone = pre + std::to_string(i - 2);
+      // The intent first: a kill between the operations and their record
+      // leaves either outcome, and the verifier accepts both.
+      std::ofstream(ledger, std::ios::app)
+          << "p " << prev << " " << gone << "\n" << std::flush;
+      CHK(f.Rename(d, prev, d, prev + "r", 0) == 0);
+      CHK(f.Unlink(d, gone) == 0);
+      CHK(f.Fsync(d) == 0);
+      std::ofstream(ledger, std::ios::app)
+          << "r " << prev << "\nu " << gone << "\n" << std::flush;
+    }
+  }
+}
+
+/** Mount after the kill and check the ledger against the namespace. */
+void PhaseKillVerify() {
+  const std::string ledger = ctp::SystemInfo::Getenv(kLedgerEnv);
+  std::map<std::string, std::pair<int, size_t>> want;  // name -> seed, size
+  std::string pend_prev, pend_gone;  // an intent with no completion yet
+  std::ifstream in(ledger);
+  std::string op, name;
+  while (in >> op >> name) {
+    if (op == "w") {
+      int seed = 0;
+      size_t size = 0;
+      in >> seed >> size;
+      want[name] = {seed, size};
+    } else if (op == "p") {
+      pend_prev = name;
+      in >> pend_gone;
+    } else if (op == "r") {
+      want[name + "r"] = want[name];
+      want.erase(name);
+    } else if (op == "u") {
+      want.erase(name);
+      pend_prev.clear();
+      pend_gone.clear();
+    } else if (op == "c") {  // an intent a verify found had not happened
+      pend_prev.clear();
+      pend_gone.clear();
+    }
+  }
+  fprintf(stderr, "kill verify: %zu ledgered files\n", want.size());
+  CHK(!want.empty());
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  for (const auto &[n, sv] : want) {
+    sfs::Attr a;
+    int rc = Resolve(f, "/k/" + n, &a);
+    if (rc == ENOENT && n == pend_gone) continue;  // its unlink went through
+    if (rc == ENOENT && n == pend_prev) {
+      rc = Resolve(f, "/k/" + n + "r", &a);  // its rename went through
+    }
+    if (rc != 0) {
+      fprintf(stderr, "missing %s: %d\n", n.c_str(), rc);
+      CHK(false);
+    }
+    CHK(a.size == sv.second);
+    CHK(ReadAll(f, a.ino) == Pattern(sv.second, sv.first));
+  }
+  // An intent the kill cut short: record the outcome this mount found, so
+  // later rounds expect exactly it (it is durable from here on).
+  if (!pend_prev.empty()) {
+    sfs::Attr a;
+    std::ofstream led(ledger, std::ios::app);
+    if (Resolve(f, "/k/" + pend_prev, &a) == ENOENT) {
+      led << "r " << pend_prev << "\n";
+    }
+    if (Resolve(f, "/k/" + pend_gone, &a) == ENOENT) {
+      led << "u " << pend_gone << "\n";
+    } else {
+      led << "c " << pend_gone << "\n";
+    }
+    led << std::flush;
+  }
+  // Every name present resolves to a live inode (no dangling entries).
+  sfs::Attr kd;
+  CHK(Resolve(f, "/k", &kd) == 0);
+  for (const auto &[n, ino] : List(f, kd.ino, 50)) {
+    sfs::Attr a;
+    CHK(f.GetAttr(ino, &a) == 0);
+    CHK(n[0] == 'f');
+  }
+  f.Unmount();
+}
+
+}  // namespace
+
+TEST_CASE("single_fs child phase body (runs in a child process)",
+          "[single_fs_child]") {
+  const std::string phase = ctp::SystemInfo::Getenv(kPhaseEnv);
+  if (phase.empty()) return;
+  REQUIRE(clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false));
+  if (phase == "ns") {
+    PhaseNs();
+  } else if (phase == "dir") {
+    PhaseDir();
+  } else if (phase == "evict") {
+    PhaseEvict();
+  } else if (phase == "cut_work") {
+    PhaseCutWork();
+  } else if (phase == "cut_verify") {
+    PhaseCutVerify();
+  } else if (phase == "span_work") {
+    PhaseSpanWork();
+  } else if (phase == "span_verify") {
+    PhaseSpanVerify();
+  } else if (phase == "gap_work") {
+    PhaseGapWork();
+  } else if (phase == "gap_verify") {
+    PhaseGapVerify();
+  } else if (phase == "adopt_work") {
+    PhaseAdoptWork();
+  } else if (phase == "adopt_race") {
+    PhaseAdoptRace();
+  } else if (phase == "adopt_verify") {
+    PhaseAdoptVerify();
+  } else if (phase == "super") {
+    PhaseSuper();
+  } else if (phase == "blank") {
+    PhaseBlank();
+  } else if (phase == "kill_work") {
+    PhaseKillWork();
+  } else if (phase == "kill_verify") {
+    PhaseKillVerify();
+  } else {
+    FAIL("unknown phase " << phase);
+  }
+  fflush(stderr);
+  _exit(0);  // skip client teardown: a phase is done when it returns
+}
+
+TEST_CASE("single_fs: namespace operations across remounts", "[single_fs]") {
+  RunPhases({"ns"});
+}
+
+TEST_CASE("single_fs: a directory across block splits", "[single_fs]") {
+  RunPhases({"dir"});
+}
+
+TEST_CASE("single_fs: a tiny cache budget evicts and reloads", "[single_fs]") {
+  RunPhases({"evict"});
+}
+
+TEST_CASE("single_fs: a daemon killed after a truncate loses no fsynced data",
+          "[single_fs][crash]") {
+  RunPhases({"cut_work", "cut_verify"});
+}
+
+TEST_CASE("single_fs: replay takes a journal chunk that spans the write-back",
+          "[single_fs][crash]") {
+  RunPhases({"span_work", "span_verify"});
+}
+
+TEST_CASE("single_fs: a journal with a gap is not mounted",
+          "[single_fs][crash]") {
+  RunPhases({"gap_work", "gap_verify"});
+}
+
+TEST_CASE("single_fs: a gap left by deferred syncs is mounted up to it",
+          "[single_fs][crash]") {
+  ctp::SystemInfo::Setenv(kDeferredEnv, "1", 1);
+  RunPhases({"gap_work", "gap_verify"});
+  ctp::SystemInfo::Unsetenv(kDeferredEnv);
+}
+
+/**
+ * Replace the runtime kAdoptRounds times under a live phase, then mount
+ * again and compare the files whose fsync returned 0.
+ * @param phase_name the phase that keeps the filesystem mounted
+ */
+void RunRuntimeReplaced(const std::string &phase_name) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  auto rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, false, "first"));
+  std::atomic<int> rc{-1};
+  std::atomic<bool> done{false};
+  std::thread phase([&] {
+    rc = RunPhase(phase_name, work);
+    done = true;
+  });
+  bool ok = true;
+  for (int round = 0; round < kAdoptRounds && ok; ++round) {
+    const std::string r = std::to_string(round);
+    while (!fs::exists(work / (kAdoptReady + r)) && !done.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    rt->server.Kill();
+    // A client probes its runtime once a second; one back before the probe is
+    // taken for the old one and the client waits forever (#1583).
+    std::this_thread::sleep_for(std::chrono::milliseconds(kAdoptDownMs));
+    rt = std::make_unique<Runtime>();
+    ok = rt->Start(work, true, "again" + r);
+    std::ofstream(work / (kAdoptUp + r)) << "up\n";
+  }
+  phase.join();
+  REQUIRE(ok);
+  REQUIRE(rc == 0);
+  REQUIRE(RunPhase("adopt_verify", work) == 0);
+  rt->Stop(work);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+TEST_CASE("single_fs: fsync keeps its promise when the runtime is replaced",
+          "[single_fs][crash]") {
+  RunRuntimeReplaced("adopt_work");
+}
+
+TEST_CASE("single_fs: fsync keeps its promise for writes racing a restart",
+          "[single_fs][crash]") {
+  RunRuntimeReplaced("adopt_race");
+}
+
+TEST_CASE("single_fs: a store without a usable superblock is not formatted",
+          "[single_fs][crash]") {
+  RunPhases({"super"});
+}
+
+TEST_CASE("single_fs: a blank store is formatted", "[single_fs]") {
+  RunPhases({"blank"});
+}
+
+/** What happens to the runtime after the daemon is killed. */
+enum class RuntimeFate { kLives, kKilled, kStopped };
+
+/**
+ * Kill the daemon `rounds` times mid-workload; verify after each.
+ * @param rounds how many times
+ * @param fate the runtime lives on, is SIGKILLed too, or is stopped in order
+ */
+void RunDaemonKills(int rounds, RuntimeFate fate) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv(kLedgerEnv, (work / "ledger.txt").string(), 1);
+  auto rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, false, "first"));
+  for (int r = 0; r < rounds; ++r) {
+    INFO("round " << r);
+    REQUIRE(RunPhase("kill_work", work, 1500 + 700 * r) == 0);
+    if (fate != RuntimeFate::kLives) {
+      if (fate == RuntimeFate::kKilled) {
+        rt->server.Kill();  // with the daemon's puts in flight
+      } else {
+        rt->server.Stop();
+      }
+      rt = std::make_unique<Runtime>();
+      REQUIRE(rt->Start(work, true, "r" + std::to_string(r)));
+    }
+    REQUIRE(RunPhase("kill_verify", work) == 0);
+  }
+  rt->Stop(work);
+  ctp::SystemInfo::Unsetenv(kLedgerEnv);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+TEST_CASE("single_fs: the daemon killed mid-workload keeps what it fsynced",
+          "[single_fs][crash]") {
+  RunDaemonKills(4, RuntimeFate::kLives);
+}
+
+TEST_CASE("single_fs: daemon and runtime killed keep what was fsynced",
+          "[single_fs][crash]") {
+  RunDaemonKills(3, RuntimeFate::kKilled);
+}
+
+TEST_CASE("single_fs: daemon killed and runtime stopped keep what was fsynced",
+          "[single_fs][crash]") {
+  RunDaemonKills(2, RuntimeFate::kStopped);
+}
+
+SIMPLE_TEST_MAIN()
