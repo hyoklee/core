@@ -119,6 +119,9 @@ endif()
 if(NOT WIN32 AND ZLIB_FOUND)
   message(STATUS "CAE Dataverse support: ENABLED")
   add_compile_definitions(CAE_ENABLE_DATAVERSE)
+  # zlib also lets the HDF5 assimilator inflate deflate-filtered chunks in
+  # parallel (hdf5_file_assimilator.cc, ReadDeflatedParallel).
+  add_compile_definitions(CAE_HAVE_ZLIB)
   list(APPEND RUNTIME_SOURCES
     src/factory/dataverse_fetch.cc
     src/factory/dataverse_file_assimilator.cc)
