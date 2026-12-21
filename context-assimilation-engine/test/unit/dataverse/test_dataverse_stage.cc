@@ -474,8 +474,20 @@ TEST_CASE("dataverse_cache_dir", "[dataverse]") {
   REQUIRE(cae::DataverseCacheDir(s) ==
           "/home/u/.clio/cae_dataverse/doi_10.7910_DVN_LCCLLW");
   ::unsetenv("HOME");
+  // With no home the cache falls back to the temp directory, which honors
+  // these variables (macOS sets TMPDIR to /var/folders/.../T/).
+  std::map<std::string, std::string> tmp_env;
+  for (const char *v : {"USERPROFILE", "TMPDIR", "TMP", "TEMP", "TEMPDIR"}) {
+    if (const char *e = std::getenv(v)) tmp_env[v] = e;
+    ::unsetenv(v);
+  }
   REQUIRE(cae::DataverseCacheDir(s) ==
           "/tmp/.clio/cae_dataverse/doi_10.7910_DVN_LCCLLW");
+  ::setenv("TMPDIR", (TmpDir() + "/").c_str(), 1);
+  REQUIRE(cae::DataverseCacheDir(s) ==
+          TmpDir() + "/.clio/cae_dataverse/doi_10.7910_DVN_LCCLLW");
+  ::unsetenv("TMPDIR");
+  for (const auto &[k, v] : tmp_env) ::setenv(k.c_str(), v.c_str(), 1);
   if (!saved.empty()) ::setenv("HOME", saved.c_str(), 1);
 }
 

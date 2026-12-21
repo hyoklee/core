@@ -495,6 +495,9 @@ std::string DataverseCacheDir(const DataverseSource &s) {
     if (home.empty()) {
       std::error_code ec;
       home = fs::temp_directory_path(ec).string();
+      // macOS's $TMPDIR ends in '/'.
+      while (home.size() > 1 && (home.back() == '/' || home.back() == '\\'))
+        home.pop_back();
     }
     base = home + "/.clio/cae_dataverse";
   }
@@ -521,7 +524,10 @@ DataverseStageResult DataverseStage(const std::string &src,
   while (run.stage_dir.size() > 1 && run.stage_dir.back() == '/')
     run.stage_dir.pop_back();
   run.tmp_dir = run.stage_dir + "/.cae-tmp";
-  if (!http_detail::MkdirP(run.tmp_dir, &res.error)) return res;
+  if (std::string why; !http_detail::MkdirP(run.tmp_dir, &why)) {
+    res.error = "cannot create " + run.tmp_dir + ": " + why;
+    return res;
+  }
 
   // 1. The dataset's files (a plain web URL is a dataset of one file).
   std::vector<DataverseFile> files;
