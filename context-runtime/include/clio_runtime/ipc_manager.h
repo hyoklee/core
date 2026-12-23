@@ -716,13 +716,6 @@ class IpcManager {
   bool ReconnectToOriginalHost();
 
   /**
-   * Tear down the client's control transport and its receive thread, and
-   * connect a fresh one to the local runtime.
-   * @return true if the new transport was created
-   */
-  bool RecreateControlTransport();
-
-  /**
    * Wait for server to come back and reconnect.
    * Polls with 1-second intervals up to the lesser of client_retry_timeout_
    * and max_sec. Returns false if either timeout elapses (issue #1096).

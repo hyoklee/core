@@ -4400,50 +4400,6 @@ bool IpcManager::ReattachShm() {
   return ok;
 }
 
-bool IpcManager::RecreateControlTransport() {
-  auto *config = CLIO_CONFIG_MANAGER;
-  u32 port = config->GetPort();
-
-  if (zmq_recv_running_.load()) {
-    zmq_recv_running_.store(false);
-    if (zmq_recv_thread_.joinable()) {
-      zmq_recv_thread_.join();
-    }
-  }
-  zmq_transport_.reset();
-  {
-    std::lock_guard<std::mutex> lock(pending_futures_mutex_);
-    pending_zmq_futures_.clear();
-    pending_response_archives_.clear();
-  }
-  try {
-    if (UseLocalZmqIpc()) {
-      // macOS (issue #482): the original control transport was the unix
-      // SocketTransport (ClientInit / WaitForLocalServer do the same). A ZMQ
-      // DEALER here cannot receive the restarted server's ROUTER reply on
-      // macOS 14+, so the reconnect would time out forever. Recreate the
-      // SocketTransport against the restarted daemon's IPC endpoint.
-      ctp::SystemInfo::EnsureMemfdDir();
-      std::string ipc_path = ctp::SystemInfo::GetMemfdPath(
-          "clio_" + std::to_string(port) + ".ipc");
-      zmq_transport_ = ctp::lbm::TransportFactory::Get(
-          ipc_path, ctp::lbm::TransportType::kSocket,
-          ctp::lbm::TransportMode::kClient, "ipc", 0);
-    } else {
-      zmq_transport_ = ctp::lbm::TransportFactory::Get(
-          config->GetServerAddr(), ctp::lbm::TransportType::kZeroMq,
-          ctp::lbm::TransportMode::kClient, "tcp", port + 3);
-    }
-  } catch (const std::exception &e) {
-    HLOG(kError, "RecreateControlTransport: transport recreate failed: {}",
-         e.what());
-    return false;
-  }
-  zmq_recv_running_.store(true);
-  zmq_recv_thread_ = std::thread([this]() { RecvZmqClientThread(); });
-  return true;
-}
-
 bool IpcManager::ReconnectToOriginalHost() {
   HLOG(kInfo, "ReconnectToOriginalHost: Attempting to reconnect to restarted server");
 
@@ -4454,10 +4410,6 @@ bool IpcManager::ReconnectToOriginalHost() {
     // files), so ClientInitShm would happily attach a dead runtime's
     // segments and the RegisterMemory round trip below would wait forever --
     // a client whose runtime died hung instead of failing (#722).
-    // On macOS the control path is a unix socket (see ClientInit), which
-    // does not reconnect by itself: the old connection to the dead runtime
-    // only ever answers EPIPE.
-    if (UseLocalZmqIpc() && !RecreateControlTransport()) return false;
     if (!WaitForLocalServer()) return false;
 
     if (!ReattachShm()) return false;
@@ -4490,7 +4442,48 @@ bool IpcManager::ReconnectToOriginalHost() {
   // ROUTER already saw an EPIPE on this identity and HANDSHAKE keeps
   // failing on every retry. Tear the DEALER fully down and rebuild it
   // so the next WaitForLocalServer goes through a fresh socket.
-  if (ipc_mode_ == IpcMode::kTcp && !RecreateControlTransport()) return false;
+  if (ipc_mode_ == IpcMode::kTcp) {
+    auto *config = CLIO_CONFIG_MANAGER;
+    u32 port = config->GetPort();
+
+    if (zmq_recv_running_.load()) {
+      zmq_recv_running_.store(false);
+      if (zmq_recv_thread_.joinable()) {
+        zmq_recv_thread_.join();
+      }
+    }
+    zmq_transport_.reset();
+    {
+      std::lock_guard<std::mutex> lock(pending_futures_mutex_);
+      pending_zmq_futures_.clear();
+      pending_response_archives_.clear();
+    }
+    try {
+      if (UseLocalZmqIpc()) {
+        // macOS (issue #482): the original control transport was the unix
+        // SocketTransport (ClientInit / WaitForLocalServer do the same). A ZMQ
+        // DEALER here cannot receive the restarted server's ROUTER reply on
+        // macOS 14+, so the reconnect would time out forever. Recreate the
+        // SocketTransport against the restarted daemon's IPC endpoint.
+        ctp::SystemInfo::EnsureMemfdDir();
+        std::string ipc_path = ctp::SystemInfo::GetMemfdPath(
+            "clio_" + std::to_string(port) + ".ipc");
+        zmq_transport_ = ctp::lbm::TransportFactory::Get(
+            ipc_path, ctp::lbm::TransportType::kSocket,
+            ctp::lbm::TransportMode::kClient, "ipc", 0);
+      } else {
+        zmq_transport_ = ctp::lbm::TransportFactory::Get(
+            config->GetServerAddr(), ctp::lbm::TransportType::kZeroMq,
+            ctp::lbm::TransportMode::kClient, "tcp", port + 3);
+      }
+    } catch (const std::exception &e) {
+      HLOG(kError, "ReconnectToOriginalHost: TCP transport recreate failed: {}",
+           e.what());
+      return false;
+    }
+    zmq_recv_running_.store(true);
+    zmq_recv_thread_ = std::thread([this]() { RecvZmqClientThread(); });
+  }
 
   // Re-verify server via ClientConnectTask (updates client_generation_)
   if (!WaitForLocalServer()) return false;
