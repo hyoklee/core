@@ -59,6 +59,7 @@
 #include "clio_runtime/scheduler/scheduler.h"
 #include "clio_runtime/task.h"
 #include "clio_runtime/task_archives.h"
+#include "clio_runtime/peer_lease.h"
 #include "clio_runtime/types.h"
 #include "clio_runtime/worker.h"
 #include "clio_runtime/ipc/ipc_cpu2self.h"
@@ -507,6 +508,34 @@ class IpcManager {
     ctp::ipc::FullPtr<char> full_ptr(ToFullPtr<char>(buffer_ptr));
     FreeBuffer(full_ptr);
   }
+
+  /** Largest buffer AcquireScratchBuffer keeps per thread (1 MiB). */
+  static constexpr size_t kMaxScratchBuffer = size_t(1) << 20;
+
+#if !CTP_IS_DEVICE_PASS
+  /**
+   * A shared-memory buffer for one task's data, reused by this thread.
+   *
+   * Each client alloc/free goes through the allocator's cross-process lock,
+   * which costs FUSE reads and writes hundreds of microseconds per op when
+   * a node's threads contend for it. A thread instead keeps one buffer and
+   * reuses it for its next op. Requests larger than kMaxScratchBuffer, and a
+   * request made while the thread's buffer is out, get AllocateBuffer.
+   * Pair every call with ReleaseScratchBuffer.
+   * @param size bytes needed
+   * @return the buffer (null if allocation failed)
+   */
+  FullPtr<char> AcquireScratchBuffer(size_t size);
+
+  /**
+   * Return a buffer from AcquireScratchBuffer.
+   * @param buf the buffer
+   * @param done true only if every task given the buffer has completed;
+   *        false (a wait that timed out or was abandoned: the runtime may
+   *        still write into it) retires it, never to be reused or freed
+   */
+  void ReleaseScratchBuffer(FullPtr<char> buf, bool done);
+#endif
 
   /**
    * Allocate and construct an object using placement new
@@ -1039,6 +1068,26 @@ class IpcManager {
    * missed the silence window and healthy nodes were declared dead).
    */
   u64 NsSincePong(u64 node_id) const;
+  /**
+   * How long a node may be silent before its peers declare it dead (s).
+   * Default 30; CLIO_PROBE_SILENCE_S overrides it, and must be the same on
+   * every node (see PeersHoldUsAlive).
+   */
+  static double ProbeSilenceSec();
+  /**
+   * Whether no peer can have declared this node dead yet (see PeerLease).
+   * This node knows by its own clock, before its own failure detector
+   * notices anything. With SWIM on there is no such bound: always false.
+   * Ask after the operation the answer is needed for, not before it.
+   * @param lapses the count of LeaseLapses() the caller has dealt with
+   */
+  bool PeersHoldUsAlive(u64 lapses) const {
+    return peer_lease_.Holds(PeerLease::Now(), lapses);
+  }
+  /** @return times a peer may have held this node dead since it started */
+  u64 LeaseLapses() const {
+    return peer_lease_.Lapses();
+  }
   /** Start / stop the control channel thread (runtime only). */
   void StartControlChannel();
   void StopControlChannel();
@@ -1804,8 +1853,10 @@ class IpcManager {
    * Clear all memfd symlinks from the per-user clio directory.
    *
    * Called during RuntimeInit to clean up leftover memfd symlinks
-   * from previous runs or crashed processes. Since the directory is
-   * per-user, all entries are cleaned up.
+   * from previous runs or crashed processes. Entries a live process still
+   * owns are kept: a /proc symlink to a live pid, a plain-file segment named
+   * for a live pid ("clio_<pid>_<idx>", "clio-<pid>-..."; how macOS and BSD
+   * back segments), and files of a live runtime on another port.
    *
    * @return Number of memfd symlinks successfully removed
    */
@@ -2196,6 +2247,9 @@ class IpcManager {
   // Client-side: DEALER transport for sending tasks and receiving responses
   ctp::lbm::TransportPtr zmq_transport_;
   std::mutex zmq_client_send_mutex_;
+  // Held by the heartbeat's probe through zmq_transport_ and by
+  // RebuildControlTransport while it swaps zmq_transport_.
+  mutable std::mutex zmq_transport_swap_mutex_;
 
   // Server-side: ROUTER transport for receiving client tasks and sending
   // responses
@@ -2298,6 +2352,15 @@ class IpcManager {
   /** Last pong steady-clock ns per node id (control channel). */
   std::unique_ptr<std::atomic<u64>[]> last_pong_ns_{
       new std::atomic<u64>[kHeardSlots]()};
+  PeerLease peer_lease_;  ///< renewed by the control thread
+  /**
+   * Read a pong's text after the sender's id: "<ping time> <ns without a pong
+   * from us> <its silence limit in ns>" (control thread only).
+   * @param node the peer that answered
+   * @param peer its index in peer_lease_
+   * @param text the rest of the frame; empty from an older build
+   */
+  void TakePong(u64 node, size_t peer, const char *text);
   std::thread control_thread_;
   std::atomic<bool> control_stop_{false};
   void ControlChannelLoop();
@@ -2413,6 +2476,14 @@ class IpcManager {
    * @return true when attached
    */
   bool ReattachShm();
+  /**
+   * Replace the client's control transport (zmq_transport_) with a new
+   * connection to the local runtime, restarting the receive thread on it.
+   * Futures pending on the old one are dropped: the caller resends.
+   * @param port the runtime port to connect to
+   * @return true when connected
+   */
+  bool RebuildControlTransport(u32 port);
 
   // Persistent runtime-peer connection pool. Key format:
   // "ip_address:port[#lane][#sN]"; backoff is tracked per "ip_address:port".

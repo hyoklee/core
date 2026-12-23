@@ -206,6 +206,10 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
                     cfg.meta_pool_id_.minor_ != next_pool_id_.minor_);
   meta_ = clio::cte::core::Client(meta_separate_ ? cfg.meta_pool_id_
                                                  : next_pool_id_);
+  // Persistent or volatile is decided here, once, from the configuration:
+  // a fallback must never turn a persistent volume volatile (#1622).
+  persistent_volume_ = !cfg.metadata_log_path_.empty() || meta_separate_;
+  inode_volatile_only_ = false;
   if (meta_separate_) {
     HLOG(kInfo, "filesystem: directory blocks are stored through pool {} "
          "(below the data chain's caches)", cfg.meta_pool_id_.ToString());
@@ -276,6 +280,15 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
                                        clio::run::PoolQuery::Dynamic());
     CLIO_CO_AWAIT(st);
     if (st->GetReturnCode() == 0) sys_tag_id_ = st->tag_id_;
+  }
+  {
+    // The volume version first, before this container writes anything else.
+    bool version_ok = true;
+    CLIO_CO_AWAIT(CheckVolumeVersion(version_ok));
+    if (!version_ok) {
+      fields->return_code_ = EPROTO;
+      CLIO_CO_RETURN;
+    }
   }
   split_entries_ = std::max<clio::run::u32>(cfg.dir_split_entries_, 16);
   dir_log_compact_bytes_ = cfg.dir_log_compact_bytes_;
@@ -1340,75 +1353,6 @@ clio::run::PoolQuery Runtime::PageQuery(const clio::cte::core::TagId &tag,
       clio::cte::core::FailoverContainer(clio::cte::core::kCtePoolId, owner)));
 }
 
-void Runtime::PlanReadahead(clio::run::u64 key, clio::run::u64 offset,
-                            clio::run::u64 want, clio::run::u64 file_size,
-                            clio::run::u64 *from, clio::run::u64 *to) {
-  // CLIO_HFS_READAHEAD_PAGES: pages warmed ahead of a sweep of small reads
-  // (default 8, 0 = off); CLIO_HFS_READAHEAD_MAX_READ: largest read that
-  // plans any (default 64 KiB -- a large or buffered read streams by range).
-  static const clio::run::u64 kPages = [] {
-    const char *e = std::getenv("CLIO_HFS_READAHEAD_PAGES");
-    const unsigned long long v = e != nullptr ? std::strtoull(e, nullptr, 10) : 8;
-    return std::min<clio::run::u64>(v, kMaxReadaheadPages);
-  }();
-  static const clio::run::u64 kMaxRead = [] {
-    const char *e = std::getenv("CLIO_HFS_READAHEAD_MAX_READ");
-    return e != nullptr ? std::strtoull(e, nullptr, 10) : 64ULL * 1024;
-  }();
-  static constexpr clio::run::u64 kSweepBackPages = 4;
-  static constexpr int kSweepWindowMs = 200;
-  static constexpr size_t kMaxSweeps = 4096;
-  *from = 1;
-  *to = 0;
-  if (kPages == 0 || want == 0 || want > kMaxRead || file_size == 0) return;
-  const clio::run::u64 first = offset / kFsPageSize;
-  const clio::run::u64 last = (offset + want - 1) / kFsPageSize;
-  const clio::run::u64 end_page = (file_size - 1) / kFsPageSize;
-  if (last >= end_page) return;  // nothing ahead of this read
-  const auto now = std::chrono::steady_clock::now();
-  std::lock_guard<std::mutex> lk(sweep_mu_);
-  if (sweeps_.size() >= kMaxSweeps && sweeps_.count(key) == 0) sweeps_.clear();
-  SweepState &st = sweeps_[key];
-  bool sweep = false;
-  bool seen = false;
-  for (clio::run::u32 i = 0; i < 4; ++i) {
-    const clio::run::u64 p = st.recent_[i];
-    if (p == first) seen = true;
-    if (p != ~0ULL && p < first && first - p <= kSweepBackPages &&
-        now - st.recent_at_[i] < std::chrono::milliseconds(kSweepWindowMs)) {
-      sweep = true;
-    }
-  }
-  if (!seen) {
-    st.recent_[st.next_] = first;
-    st.recent_at_[st.next_] = now;
-    st.next_ = (st.next_ + 1) % 4;
-  }
-  if (!sweep) return;
-  // A sweep restarted behind the pages planned for an earlier one.
-  if (st.high_ > last + 1 + 4 * kPages) st.high_ = last + 1;
-  *from = std::max(st.high_, last + 1);
-  *to = std::min(last + kPages, end_page);
-  if (*from <= *to) st.high_ = *to + 1;
-}
-
-void Runtime::IssueReadahead(
-    const clio::cte::core::TagId &tag, clio::run::u64 key,
-    clio::run::u64 offset, clio::run::u64 want, clio::run::u64 file_size,
-    std::vector<clio::run::Future<clio::cte::core::GetBlobTask>> &futs,
-    char *scratch) {
-  clio::run::u64 from = 0;
-  clio::run::u64 to = 0;
-  PlanReadahead(key, offset, want, file_size, &from, &to);
-  for (clio::run::u64 p = from; p <= to && futs.size() < kMaxReadaheadPages;
-       ++p) {
-    const std::string name = PageName(p * kFsPageSize);
-    futs.push_back(cte_.AsyncGetBlob(tag, name, 0, 1,
-                                     clio::cte::core::kCtePrefetchHint,
-                                     scratch + futs.size(), PageQuery(tag, name)));
-  }
-}
-
 clio::run::TaskResume Runtime::ReadPages(clio::cte::core::TagId tag,
                                          clio::run::u64 offset,
                                          clio::run::u64 want, char *dst,
@@ -1550,16 +1494,9 @@ clio::run::TaskResume Runtime::Read(clio::run::shared_ptr<ReadTask> &task) {
   if (offset >= file_size) CLIO_CO_RETURN;
   if (offset + want > file_size) want = file_size - offset;  // logical EOF
   clio::run::u32 rc = 0;
-  // Warm the pages a sweep of small reads is about to reach on their
-  // owners, then read; the hints are answered at once and awaited after.
-  std::vector<clio::run::Future<clio::cte::core::GetBlobTask>> warm;
-  char warm_bytes[kMaxReadaheadPages];
-  IssueReadahead(tag_id, FsPack(tag_id), offset, want, file_size, warm,
-                 warm_bytes);
+  // No read-ahead here: the kernel's FUSE read-ahead already streams
+  // sequential reads, and warming pages from the runtime measured no gain.
   CLIO_CO_AWAIT(ReadPages(tag_id, offset, want, dst, &rc));
-  for (size_t i = 0; i < warm.size(); ++i) {
-    CLIO_CO_AWAIT(warm[i]);
-  }
   task->bytes_read_ = rc == 0 ? want : 0;
   task->return_code_ = rc;
   CLIO_CO_RETURN;
@@ -2825,8 +2762,12 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
                                    xctx, clio::cte::core::kCtePutReplace,
                                    clio::run::PoolQuery::Dynamic());
         CLIO_CO_AWAIT(p);
-        if (p->GetReturnCode() != 0 && !asked_volatile) {
-          // No non-volatile tier takes it: keep it in RAM rather than fail.
+        if (p->GetReturnCode() != 0 && !asked_volatile &&
+            !persistent_volume_) {
+          // A volume configured volatile: RAM is where its metadata lives.
+          // On a persistent one the setxattr fails below instead: an xattr
+          // acknowledged from RAM is lost on restart, and no fsync covers
+          // it (#1622).
           xctx.min_persistence_level_ = 0;
           p = cte_.AsyncPutBlob(xattr_tag_id_, key, 0, payload.size(),
                                 buf.shm_.template Cast<void>(), -1.0f, xctx,
@@ -2834,7 +2775,13 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
                                 clio::run::PoolQuery::Dynamic());
           CLIO_CO_AWAIT(p);
         }
-        if (p->GetReturnCode() != 0) resp.rc_ = EIO;
+        if (p->GetReturnCode() != 0) {
+          const clio::run::u32 prc = p->GetReturnCode();
+          resp.rc_ = clio::cte::core::PutRcIsNoSpace(prc) ? ENOSPC : EIO;
+          HLOG(kError, "filesystem: storing the xattrs of inode {} failed "
+               "(rc {}); the setxattr fails {}", req.id_, prc,
+               resp.rc_ == ENOSPC ? "ENOSPC" : "EIO");
+        }
         ipc->FreeBuffer(buf);
       }
     }

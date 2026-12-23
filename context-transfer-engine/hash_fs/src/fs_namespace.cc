@@ -215,6 +215,12 @@ clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
   if (node_lost != nullptr) *node_lost = false;
   if (target == container_id_) {
     CLIO_CO_AWAIT(ExecShardOp(op, req, resp));
+    if (resp.rc_ == static_cast<clio::run::u32>(kFsNotOwnerYet)) {
+      // Membership moved the inode away between the caller's choice and now.
+      if (node_lost != nullptr) *node_lost = true;
+      resp = FsResp();
+      resp.rc_ = EIO;
+    }
     CLIO_CO_RETURN;
   }
   std::string enc;
@@ -226,7 +232,15 @@ clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
           static_cast<clio::run::ContainerId>(target)));
   CLIO_CO_AWAIT(t);
   resp = FsResp();
-  if (t->GetReturnCode() != 0 || !DecResp(t->resp_.str(), &resp)) {
+  const bool answered =
+      t->GetReturnCode() == 0 && DecResp(t->resp_.str(), &resp);
+  if (answered && resp.rc_ == static_cast<clio::run::u32>(kFsNotOwnerYet)) {
+    // The target does not own it yet (it has not declared the home dead):
+    // as unreachable as the home, for this call.
+    if (node_lost != nullptr) *node_lost = true;
+    resp = FsResp();
+    resp.rc_ = EIO;
+  } else if (!answered) {
     // The owner is unreachable (dead node, network timeout): the state it
     // owns is unavailable, which POSIX can only express as an I/O error.
     if (node_lost != nullptr &&
@@ -394,6 +408,12 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
   rc = 0;
   int load_err = 0;
   CLIO_CO_AWAIT(EnsureInode(req.id_, &load_err));  // lazily loaded after a restart
+  if (FindInode(req.id_) == nullptr && InodeOwner(req.id_) != container_id_) {
+    // Not ours to answer yet (kFsNotOwnerYet): EnsureInode loads only what
+    // this container owns, so "no such inode" here would be a guess.
+    rc = kFsNotOwnerYet;
+    CLIO_CO_RETURN;
+  }
   if (load_err != 0 && FindInode(req.id_) == nullptr) {
     // The record is unreadable (its owner down with no copy here, #1166):
     // nothing below may answer "no such inode" for it.
@@ -1336,6 +1356,10 @@ std::string IdsKey(clio::run::u32 c) { return "~ids." + std::to_string(c); }
 /** Blob that held the id reservation before it moved to IdsKey (read only,
  *  so a reservation stored by an earlier build is still honoured). */
 std::string IdsBlob(clio::run::u32 c) { return "ids." + std::to_string(c); }
+/** Xattr key (in the system tag) holding container `c`'s volume version. */
+std::string VolumeKey(clio::run::u32 c) {
+  return "~volume." + std::to_string(c);
+}
 /** Blob holding container `c`'s orphan list. */
 std::string OrphansBlob(clio::run::u32 c) {
   return "orphans." + std::to_string(c);
@@ -1439,6 +1463,48 @@ clio::run::TaskResume Runtime::StoreOrphans() {
     std::lock_guard<std::mutex> g(purge_mu_);
     orphans_dirty_ = true;  // retried by the next drain tick
   }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::CheckVolumeVersion(bool &ok) {
+  CLIO_TASK_BODY_BEGIN
+  ok = true;
+  if (sys_tag_id_.IsNull()) CLIO_CO_RETURN;
+  clio::run::u32 found = 0;
+  {
+    auto x = cte_.AsyncTagGetXattr(sys_tag_id_, VolumeKey(container_id_),
+                                   clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(x);
+    if (x->GetReturnCode() == 0 && x->found_) {
+      const std::string v = x->value_.str();
+      FsDec d(v.data(), v.size());
+      if (!d.U32(&found)) found = ~clio::run::u32(0);  // unreadable: refuse
+    }
+  }
+  if (found > kHfsVolumeVersion) {
+    HLOG(kError, "filesystem: container {} was written by a newer build "
+         "(volume version {}, this build knows up to {}); not serving it. "
+         "Nothing was changed", container_id_, found, kHfsVolumeVersion);
+    ok = false;
+    CLIO_CO_RETURN;
+  }
+  if (found == kHfsVolumeVersion) CLIO_CO_RETURN;
+  // None yet (a new volume, or one an older build wrote): record it now,
+  // before this container writes anything else.
+  std::string rec;
+  FsEnc(&rec).U32(kHfsVolumeVersion);
+  auto p = cte_.AsyncTagSetXattr(sys_tag_id_, VolumeKey(container_id_), rec,
+                                 0, clio::run::PoolQuery::Local());
+  CLIO_CO_AWAIT(p);
+  if (p->GetReturnCode() != 0) {
+    HLOG(kError, "filesystem: storing the volume version failed (rc {})",
+         p->GetReturnCode());
+    ok = false;
+    CLIO_CO_RETURN;
+  }
+  HLOG(kInfo, "filesystem: container {} volume version {} (was {})",
+       container_id_, kHfsVolumeVersion, found);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

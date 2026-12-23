@@ -2114,6 +2114,13 @@ class Runtime : public clio::run::Container {
   /** Rewrite this container's orphan record (inodes unlinked while open). */
   clio::run::TaskResume StoreOrphans();
   /**
+   * Read this container's volume version record; write the current one if
+   * there is none or an older one (#1615). A newer one is refused: that
+   * build's metadata may not be readable here.
+   * @param ok receives false if the container must not be served
+   */
+  clio::run::TaskResume CheckVolumeVersion(bool &ok);
+  /**
    * Restart: read this container's id reservation and orphan records,
    * start minting past the reservation, and destroy the orphans (handles do
    * not survive a restart).
@@ -2243,48 +2250,6 @@ class Runtime : public clio::run::Container {
    * @param dst destination buffer
    * @param rc receives 0 or EIO (a page whose owner cannot answer)
    */
-  /** Most pages one read may warm ahead (CLIO_HFS_READAHEAD_PAGES cap). */
-  static constexpr clio::run::u32 kMaxReadaheadPages = 32;
-  /**
-   * Pick the pages a sweep of small reads of one file is about to reach, so
-   * the read can warm them on their owners first (IssueReadahead). A sweep
-   * is this node touching a page within kSweepBackPages after one it touched
-   * in the last kSweepWindowMs; each page is planned once per sweep.
-   * @param key       the file's packed tag (sweep state key)
-   * @param offset    read offset
-   * @param want      read length (already clamped to the file size)
-   * @param file_size the file's size (no page past it is planned)
-   * @param from      out: first page to warm
-   * @param to        out: last page to warm (to < from: none)
-   */
-  void PlanReadahead(clio::run::u64 key, clio::run::u64 offset,
-                     clio::run::u64 want, clio::run::u64 file_size,
-                     clio::run::u64 *from, clio::run::u64 *to);
-  /**
-   * Send a kCtePrefetchHint one-byte GetBlob to the owner of each planned
-   * page: an owner with a shared-memory cache starts filling the page in
-   * the background and answers at once (any other pool reads one byte).
-   * @param tag   the file's tag
-   * @param key   the file's packed tag
-   * @param offset, want, file_size  the read being served (see PlanReadahead)
-   * @param futs  out: the hints in flight (the caller awaits them after its
-   *              own read)
-   * @param scratch one byte per hint for the answers (kMaxReadaheadPages)
-   */
-  void IssueReadahead(const clio::cte::core::TagId &tag, clio::run::u64 key,
-                      clio::run::u64 offset, clio::run::u64 want,
-                      clio::run::u64 file_size,
-                      std::vector<clio::run::Future<clio::cte::core::GetBlobTask>> &futs,
-                      char *scratch);
-  /** Per-file sweep detection for PlanReadahead (guarded by sweep_mu_). */
-  struct SweepState {
-    clio::run::u64 recent_[4] = {~0ULL, ~0ULL, ~0ULL, ~0ULL};  ///< pages
-    std::chrono::steady_clock::time_point recent_at_[4];  ///< first touched
-    clio::run::u32 next_ = 0;   ///< ring slot to overwrite next
-    clio::run::u64 high_ = 0;   ///< pages below this were planned already
-  };
-  std::mutex sweep_mu_;
-  std::unordered_map<clio::run::u64, SweepState> sweeps_;
   clio::run::TaskResume ReadPages(clio::cte::core::TagId tag,
                                   clio::run::u64 offset, clio::run::u64 want,
                                   char *dst, clio::run::u32 *rc);
@@ -2370,9 +2335,18 @@ class Runtime : public clio::run::Container {
    * @param fi the inode
    */
   void LogInode(const InodeState &fi);
-  /** Set once a non-volatile placement of an inode record failed but a RAM
-   *  one succeeded: the deployment has no persistent tier to put them on. */
+  /** Set once a non-volatile placement of metadata failed but a RAM one
+   *  succeeded, on a volume configured volatile (persistent_volume_ false):
+   *  later metadata puts ask for RAM first. Never set on a persistent volume,
+   *  where such a fallback would acknowledge metadata that a restart loses
+   *  (#1622). */
   bool inode_volatile_only_ = false;
+  /** The volume is configured to survive a restart: it has a namespace log
+   *  (metadata_log_path) or a separate metadata pool. Decided once, when the
+   *  container is created. On it, metadata no non-volatile tier accepts fails
+   *  the operation (ENOSPC on a full store, as on ext4) instead of going to
+   *  RAM behind a successful reply that no fsync could make durable. */
+  bool persistent_volume_ = false;
   /**
    * Store one inode record in its CTE tag (non-volatile tier first, RAM if
    * no tier accepts it).
@@ -2627,9 +2601,33 @@ class Runtime : public clio::run::Container {
    * @param packed inode id
    * @param resp receives attr_ and str_ (symlink target); rc_ ENOENT if the
    *        inode does not exist
+   * @param lease if set, lowered to when a cached copy may be used until
+   *
+   * A home lost with the fetch in flight is not an EIO yet: the stat asks
+   * again as soon as the death is declared (InodeOwner then names the
+   * stand-in), or every kStatLostRecallMs, for up to kStatLostRetryMs
+   * (plus the last call). The death is declared ~10-20 s after a kill.
    */
   clio::run::TaskResume StatInode(clio::run::u64 packed, FsResp &resp,
                                   clio::run::u64 *lease = nullptr);
+  /**
+   * One attempt of StatInode.
+   * @param packed inode id
+   * @param resp as for StatInode
+   * @param lease as for StatInode
+   * @param lost set when the home was lost with the fetch in flight
+   */
+  clio::run::TaskResume StatInodeOnce(clio::run::u64 packed, FsResp &resp,
+                                      clio::run::u64 *lease, bool *lost);
+  /** How long StatInode keeps asking after its home is lost (ms). Kept
+   *  well under the 120 s a FUSE caller (the suite agent) waits for an op;
+   *  the FUSE daemon and kernel set no request timeout of their own. */
+  static constexpr clio::run::u64 kStatLostRetryMs = 45000;
+  /** StatInode asks a lost home again after this long (ms) if no stand-in
+   *  has been named, in case it was only slow. */
+  static constexpr clio::run::u64 kStatLostRecallMs = 1000;
+  /** How often StatInode checks whether a stand-in was named (us). */
+  static constexpr double kStatLostPollUs = 10000.0;
   /**
    * Copy an inode's attributes into a Getattr reply.
    * @param a the attributes (StatRow / StatInode)
@@ -2981,6 +2979,12 @@ static constexpr int kFsRedirect = 0x10000;
  *  step (it does not own the new id): nothing was stored or inserted; the
  *  sender uses the two-step create. */
 static constexpr int kFsNoCombine = 0x10001;
+/** An inode op reached a container that does not own the inode in its own
+ *  view of membership: the caller already sees it as the stand-in for a
+ *  dead home, and this node has not declared that death yet (each node
+ *  declares it on its own, ~0.5 s apart). CallShard reports it as a lost
+ *  node, so callers that retry on one ask again; never ENOENT. */
+static constexpr int kFsNotOwnerYet = 0x10002;
 
 /**
  * Add one finished task to the per-method timing totals that
